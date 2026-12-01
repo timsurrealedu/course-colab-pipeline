@@ -224,14 +224,18 @@ if mp4_files:
 
 gui_steps, whiteboards = [], []
 if keyframes:
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
-    print(f"[colab_job] Loading {{CFG['vlm_model']}} (GPU VRAM: {{vram_gb:.1f}} GB) for {{len(keyframes)}} keyframes...", flush=True)
+    model_id = CFG["vlm_model"]
+    if vram_gb < 20 and model_id == "Qwen/Qwen2.5-VL-7B-Instruct":
+        model_id = "Qwen/Qwen2.5-VL-3B-Instruct"
+    print(f"[colab_job] Loading {{model_id}} (GPU VRAM: {{vram_gb:.1f}} GB) for {{len(keyframes)}} keyframes...", flush=True)
     if vram_gb < 20:
         bnb_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
-        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], quantization_config=bnb_cfg, device_map="auto")
+        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, quantization_config=bnb_cfg, device_map="auto")
     else:
-        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
-    processor = AutoProcessor.from_pretrained(CFG["vlm_model"])
+        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
+    processor = AutoProcessor.from_pretrained(model_id, min_pixels=128 * 28 * 28, max_pixels=512 * 28 * 28)
     for idx, kf in enumerate(keyframes, start=1):
         nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
         has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
@@ -247,14 +251,15 @@ if keyframes:
         img_in, vid_in = process_vision_info(messages)
         inputs = processor(text=[text], images=img_in, videos=vid_in, padding=True, return_tensors="pt").to("cuda")
         with torch.inference_mode():
-            out_ids = vlm.generate(**inputs, max_new_tokens=380)
+            out_ids = vlm.generate(**inputs, max_new_tokens=280)
         answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
+        del inputs, out_ids
         parsed = parse_vlm_response(answer)
         if parsed["kind"] == "GUI_DEMO":
             gui_steps.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "app_name": parsed["app_or_topic"] or "App", "instructions": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
         elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
             whiteboards.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "topic": parsed["app_or_topic"] or "Whiteboard", "transcription": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
-        if idx % 25 == 0 or idx == len(keyframes):
+        if idx % 10 == 0 or idx == len(keyframes):
             print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)
 
 bundle = build_course_bundle(CFG["course_title"], CFG["course_slug"], slides_data, transcript_segments, gui_steps, whiteboards)
