@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
 from pathlib import Path
 
 from course_pipeline.drive_sync import extract_folder_id
@@ -251,16 +252,38 @@ def run_on_colab(
         script_path = Path(tmp.name)
 
     gpu_candidates = ["L4", "A100", "T4"] if gpu == "auto" else [g.strip() for g in gpu.split(",") if g.strip()]
+    base_cmd = [colab_bin]
+    if auth_mode == "adc":
+        base_cmd.append("--auth=adc")
     try:
         last_exc: Exception | None = None
         for candidate_gpu in gpu_candidates:
-            cmd = [colab_bin]
-            if auth_mode == "adc":
-                cmd.append("--auth=adc")
-            cmd.extend(["run", "--timeout", "0", "--gpu", candidate_gpu, str(script_path)])
-            print(f"[colab_runner] Trying Colab GPU: {candidate_gpu}", flush=True)
+            session_name = f"cp-{uuid.uuid4().hex[:6]}"
+            print(f"[colab_runner] Trying Colab GPU: {candidate_gpu} (session {session_name})", flush=True)
             try:
-                return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, text=True, capture_output=capture_output)
+                subprocess.run(
+                    [*base_cmd, "new", "-s", session_name, "--gpu", candidate_gpu],
+                    stdin=subprocess.DEVNULL,
+                    check=True,
+                    text=True,
+                    capture_output=capture_output,
+                )
+                try:
+                    return subprocess.run(
+                        [*base_cmd, "exec", "-s", session_name, "--timeout", "0", "-f", str(script_path)],
+                        stdin=subprocess.DEVNULL,
+                        check=True,
+                        text=True,
+                        capture_output=capture_output,
+                    )
+                finally:
+                    subprocess.run(
+                        [*base_cmd, "stop", "-s", session_name],
+                        stdin=subprocess.DEVNULL,
+                        check=False,
+                        text=True,
+                        capture_output=capture_output,
+                    )
             except subprocess.CalledProcessError as exc:
                 last_exc = exc
                 if len(gpu_candidates) > 1:
