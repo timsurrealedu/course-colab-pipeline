@@ -1,0 +1,23 @@
+{
+  "dest_root": "/home/timsurreal/Documents/Workspace/University/BINUS/Sem3/uas",
+  "lab_courses": ["comphys", "netpentest"],
+  "courses": ["comptech", "comphys", "netpentest", "ai", "ada", "pdm"],
+  "aliases": {
+    "compilation techniques": "comptech",
+    "computational physics": "comphys",
+    "scie6063": "comphys",
+    "network penetration testing": "netpentest",
+    "artificial intelligence": "ai",
+    "algorithm design and analysis": "ada",
+    "program design methods": "pdm"
+  },
+  "root_folder": "https://drive.google.com/drive/u/0/folders/1l9jwZTGKpwZ2ZNEP9R19hUpnYcNABaF7",
+  "explicit_folders": [
+    {
+      "course": "comphys",
+      "kind": "labvids",
+      "url": "https://drive.google.com/drive/folders/1qpfoBVcYqWyrfX0HSCC27mf1gkK_Fkoh",
+      "extensions": [".mp4", ".mkv", ".mov", ".webm", ".pptx", ".pdf"]
+    }
+  ]
+}

@@ -185,14 +185,12 @@ def build_course_bundle(
             })
         modules.append({"name": "Slide Decks", "stations": slide_stations[:7]})
 
-    videos = sorted(
-        {
-            *(str(s.get("source_video", "")) for s in transcript_segments),
-            *(str(g.get("source_video", "")) for g in gui_steps),
-            *(str(w.get("source_video", "")) for w in whiteboards),
-        }
-        - {""}
-    )
+    seen_videos: dict[str, None] = {}
+    for item in (*transcript_segments, *gui_steps, *whiteboards):
+        v = str(item.get("source_video", ""))
+        if v:
+            seen_videos.setdefault(v, None)
+    videos = list(seen_videos.keys())
 
     remaining_slots = max(1, 6 - len(modules))
     if len(videos) <= remaining_slots:
