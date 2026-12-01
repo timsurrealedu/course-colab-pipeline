@@ -173,18 +173,7 @@ def _build_drive_service(token_path: str | Path | None = None, client_secrets: s
             "(or running inside Colab / using rclone)."
         ) from exc
 
-    # 1. Colab runtime auth if inside Google Colab
-    try:
-        from google.colab import auth as colab_auth  # type: ignore
-        import google.auth  # type: ignore
-
-        colab_auth.authenticate_user()
-        creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.readonly"])
-        return build("drive", "v3", credentials=creds)
-    except ImportError:
-        pass
-
-    # 2. Local OAuth token or client_secrets.json
+    # 1. Cached OAuth token (works both locally and headlessly inside Colab VMs)
     from google.auth.transport.requests import Request  # type: ignore
     from google.oauth2.credentials import Credentials  # type: ignore
 
@@ -194,6 +183,8 @@ def _build_drive_service(token_path: str | Path | None = None, client_secrets: s
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
         tok_file.write_text(creds.to_json(), encoding="utf-8")
+
+    # 2. Non-interactive ADC
     if not creds or not creds.valid:
         try:
             import google.auth  # type: ignore
@@ -203,6 +194,20 @@ def _build_drive_service(token_path: str | Path | None = None, client_secrets: s
                 creds = adc_creds
         except Exception:
             pass
+
+    # 3. Interactive Colab notebook auth (only when no token_path/ADC is available)
+    if not creds or not creds.valid:
+        try:
+            from google.colab import auth as colab_auth  # type: ignore
+            import google.auth  # type: ignore
+
+            colab_auth.authenticate_user()
+            creds, _ = google.auth.default(scopes=scopes)
+            return build("drive", "v3", credentials=creds)
+        except ImportError:
+            pass
+
+    # 4. Local OAuth browser consent flow
     if not creds or not creds.valid:
         sec_file = Path(client_secrets or Path.home() / ".config" / "course-colab-pipeline" / "client_secrets.json")
         if not sec_file.is_file():
@@ -514,10 +519,11 @@ def sync_private_drive_root(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             req = service.files().get_media(fileId=item["id"], supportsAllDrives=True)
             with out_path.open("wb") as fh:
-                downloader = MediaIoBaseDownload(fh, req)
+                downloader = MediaIoBaseDownload(fh, req, chunksize=16 * 1024 * 1024)
                 done = False
                 while not done:
                     _, done = downloader.next_chunk()
+            print(f"  [drive] downloaded {rel_prefix / item['name']}", flush=True)
             saved.append(str(out_path))
         return saved
 
@@ -576,10 +582,11 @@ def download_drive_folder_tree(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             req = service.files().get_media(fileId=item["id"], supportsAllDrives=True)
             with out_path.open("wb") as fh:
-                downloader = MediaIoBaseDownload(fh, req)
+                downloader = MediaIoBaseDownload(fh, req, chunksize=16 * 1024 * 1024)
                 done = False
                 while not done:
                     _, done = downloader.next_chunk()
+            print(f"  [drive] downloaded {rel_prefix / item['name']}", flush=True)
             saved.append(str(out_path))
 
     walk(folder_id)
