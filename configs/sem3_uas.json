@@ -1,8 +1,8 @@
 {
   "dest_root": "/home/timsurreal/Documents/Workspace/University/BINUS/Sem3/uas",
-  "drive_dest_parts": ["sem3", "uas"],
+  "drive_dest_parts": ["BINUS", "SEM3", "UAS"],
   "lab_courses": ["comphys", "netpentest"],
-  "courses": ["comptech", "comphys", "netpentest", "ai", "ada", "pdm"],
+  "courses": ["comptech", "comphys", "netpentest", "ai", "ada", "agama"],
   "aliases": {
     "compilation techniques": "comptech",
     "computational physics": "comphys",
@@ -12,7 +12,6 @@
     "algorithm design and analysis": "ada",
     "program design methods": "pdm"
   },
-  "root_folder": "https://drive.google.com/drive/u/0/folders/1l9jwZTGKpwZ2ZNEP9R19hUpnYcNABaF7",
   "explicit_folders": [
     {
       "course": "comphys",

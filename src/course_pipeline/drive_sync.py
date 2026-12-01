@@ -243,24 +243,10 @@ def _drive_list_children(service: Any, parent_id: str) -> list[dict[str, Any]]:
 
 
 def _ensure_drive_folder(service: Any, name: str, parent_id: str = "root") -> str:
-    """Find or create a folder inside Google Drive under parent_id."""
-    safe_name = name.replace("'", "\\'")
-    resp = (
-        service.files()
-        .list(
-            q=(
-                f"'{parent_id}' in parents and name = '{safe_name}' "
-                "and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
-            ),
-            fields="files(id, name)",
-            supportsAllDrives=True,
-            includeItemsFromAllDrives=True,
-        )
-        .execute()
-    )
-    files = resp.get("files", [])
-    if files:
-        return str(files[0]["id"])
+    """Find (case-insensitively) or create a folder inside Google Drive under parent_id."""
+    for child in _drive_list_children(service, parent_id):
+        if child["mimeType"] == "application/vnd.google-apps.folder" and child["name"].strip().lower() == name.strip().lower():
+            return str(child["id"])
     created = (
         service.files()
         .create(
@@ -279,15 +265,21 @@ def ensure_google_drive_course_tree(
     courses: list[str] | tuple[str, ...] | set[str],
     lab_courses: frozenset[str] | set[str] = DEFAULT_LAB_COURSES,
 ) -> dict[str, dict[str, str]]:
-    """Ensure MyDrive/<drive_path_parts>/<course>/{classvids,labvids} exists in Google Drive."""
+    """Ensure <drive_path_parts>/<course>/{classvids,labvids} exists in Google Drive (reusing existing case variants)."""
     parent_id = "root"
     for part in drive_path_parts:
         parent_id = _ensure_drive_folder(service, part, parent_id)
 
+    existing_by_slug = {
+        normalize_course_name(c["name"]): str(c["id"])
+        for c in _drive_list_children(service, parent_id)
+        if c["mimeType"] == "application/vnd.google-apps.folder"
+    }
+
     tree: dict[str, dict[str, str]] = {}
     for raw in sorted(set(courses)):
         slug = normalize_course_name(raw)
-        c_id = _ensure_drive_folder(service, slug, parent_id)
+        c_id = existing_by_slug.get(slug) or _ensure_drive_folder(service, slug, parent_id)
         entry = {"classvids": _ensure_drive_folder(service, "classvids", c_id)}
         if slug in lab_courses:
             entry["labvids"] = _ensure_drive_folder(service, "labvids", c_id)
@@ -303,7 +295,11 @@ def _copy_drive_tree_server_side(
     dry_run: bool = False,
 ) -> dict[str, list[str]]:
     """Server-side copy files/subfolders from src_folder_id to dest_folder_id inside Google Drive."""
-    existing = {item["name"]: item for item in _drive_list_children(service, dest_folder_id)}
+    existing = (
+        {}
+        if dest_folder_id == "dry-run"
+        else {item["name"]: item for item in _drive_list_children(service, dest_folder_id)}
+    )
     copied: list[str] = []
     skipped: list[str] = []
 
@@ -502,7 +498,11 @@ def sync_private_drive_root(
         saved: list[str] = []
         for item in list_children(folder_id):
             if item["mimeType"] == "application/vnd.google-apps.folder":
+                if item["name"] in ("_metro_export", "_cache"):
+                    continue
                 saved.extend(download_tree(item["id"], target_dir, rel_prefix / item["name"]))
+                continue
+            if item["mimeType"].startswith("application/vnd.google-apps."):
                 continue
             out_path = target_dir / rel_prefix / item["name"]
             expected_size = int(item.get("size") or 0)
@@ -543,6 +543,47 @@ def sync_private_drive_root(
             files = download_tree(child["id"], target)
             synced_courses.append({"drive_folder": child["name"], "target_dir": str(target), "files": files})
     return {"backend": "drive_api", "synced": synced_courses}
+
+
+def download_drive_folder_tree(
+    folder_url_or_id: str,
+    dest_dir: str | Path,
+    *,
+    token_path: str | Path | None = None,
+    client_secrets: str | Path | None = None,
+) -> list[str]:
+    """Download all binary files and subfolders inside one Drive course folder into dest_dir."""
+    folder_id = extract_folder_id(folder_url_or_id)
+    service = _build_drive_service(token_path=token_path, client_secrets=client_secrets)
+    from googleapiclient.http import MediaIoBaseDownload  # type: ignore
+
+    target_root = Path(dest_dir)
+    saved: list[str] = []
+
+    def walk(parent_id: str, rel_prefix: Path = Path(".")) -> None:
+        for item in _drive_list_children(service, parent_id):
+            if item["mimeType"] == "application/vnd.google-apps.folder":
+                if item["name"] in ("_metro_export", "_cache"):
+                    continue
+                walk(item["id"], rel_prefix / item["name"])
+                continue
+            if item["mimeType"].startswith("application/vnd.google-apps."):
+                continue
+            out_path = target_root / rel_prefix / item["name"]
+            expected_size = int(item.get("size") or 0)
+            if out_path.is_file() and (expected_size == 0 or out_path.stat().st_size == expected_size):
+                continue
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            req = service.files().get_media(fileId=item["id"], supportsAllDrives=True)
+            with out_path.open("wb") as fh:
+                downloader = MediaIoBaseDownload(fh, req)
+                done = False
+                while not done:
+                    _, done = downloader.next_chunk()
+            saved.append(str(out_path))
+
+    walk(folder_id)
+    return saved
 
 
 def sync_from_manifest(

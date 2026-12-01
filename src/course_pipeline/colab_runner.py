@@ -93,7 +93,7 @@ from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
 from qwen_vl_utils import process_vision_info
 
 from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response
-from course_pipeline.drive_sync import sync_private_drive_root, sync_public_folder
+from course_pipeline.drive_sync import download_drive_folder_tree, sync_public_folder
 from course_pipeline.metro_export import export_to_metro_guide
 from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
 from course_pipeline.qa_index import build_course_index
@@ -113,7 +113,8 @@ if CFG["gdrive_token_json"]:
 
 if CFG["drive_folder_id"]:
     if token_path:
-        sync_private_drive_root(CFG["drive_folder_id"], input_dir, token_path=token_path)
+        pulled = download_drive_folder_tree(CFG["drive_folder_id"], input_dir, token_path=token_path)
+        print("Pulled from Drive:", len(pulled), "files", flush=True)
     else:
         sync_public_folder(CFG["drive_folder_id"], input_dir)
 
@@ -148,8 +149,9 @@ for mp4 in sorted(input_dir.rglob("*.mp4")):
                 "end_sec": round(seg.end, 2),
                 "text": seg.text.strip(),
             }})
-    kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=1.0, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=2.0)
+    kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=0.5, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=4.0)
     keyframes.extend(kfs)
+    print(f"Transcribed & keyframed {{mp4.name}}: {{len(kfs)}} keyframes", flush=True)
 
 del whisper
 gc.collect()
@@ -159,7 +161,8 @@ if torch.cuda.is_available():
 vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
 processor = AutoProcessor.from_pretrained(CFG["vlm_model"])
 gui_steps, whiteboards = [], []
-for kf in keyframes:
+print(f"Running Qwen-VL on {{len(keyframes)}} keyframes...", flush=True)
+for idx, kf in enumerate(keyframes, start=1):
     nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
     has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
     frame_note = "Image 1 is the previous screen state; Image 2 is the new state. Compare them carefully. " if has_prev else ""
@@ -181,16 +184,19 @@ for kf in keyframes:
         gui_steps.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "app_name": parsed["app_or_topic"] or "App", "instructions": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
     elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
         whiteboards.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "topic": parsed["app_or_topic"] or "Whiteboard", "transcription": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+    if idx % 25 == 0 or idx == len(keyframes):
+        print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)
 
 bundle = build_course_bundle(CFG["course_title"], CFG["course_slug"], slides_data, transcript_segments, gui_steps, whiteboards)
 (out_dir / "course_bundle.json").write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
 build_course_index(bundle, out_dir / "course_kb.sqlite")
 metro_dir = export_to_metro_guide(bundle, out_dir / CFG["course_slug"])
 
-if token_path and CFG["drive_output_folder_id"]:
+if token_path and (CFG["drive_output_folder_id"] or CFG["drive_folder_id"]):
     from googleapiclient.http import MediaFileUpload
     from course_pipeline.drive_sync import _build_drive_service, _ensure_drive_folder
     svc = _build_drive_service(token_path=token_path)
+    target_out_id = CFG["drive_output_folder_id"] or _ensure_drive_folder(svc, "_metro_export", CFG["drive_folder_id"])
     def upload_dir(local_d: Path, parent_id: str):
         for p in sorted(local_d.iterdir()):
             if p.name == "_cache":
@@ -199,7 +205,8 @@ if token_path and CFG["drive_output_folder_id"]:
                 upload_dir(p, _ensure_drive_folder(svc, p.name, parent_id))
             else:
                 svc.files().create(body={{"name": p.name, "parents": [parent_id]}}, media_body=MediaFileUpload(str(p), resumable=True), fields="id").execute()
-    upload_dir(out_dir, CFG["drive_output_folder_id"])
+    upload_dir(out_dir, target_out_id)
+    print("Uploaded outputs to Drive folder ID:", target_out_id, flush=True)
 
 print("COLAB_DONE", json.dumps({{"slides": len(slides_data), "segments": len(transcript_segments), "keyframes": len(keyframes), "gui_steps": len(gui_steps), "whiteboards": len(whiteboards), "metro_dir": str(metro_dir)}}))
 '''
