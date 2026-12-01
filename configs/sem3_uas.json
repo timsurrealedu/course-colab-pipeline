@@ -1,5 +1,6 @@
 {
   "dest_root": "/home/timsurreal/Documents/Workspace/University/BINUS/Sem3/uas",
+  "drive_dest_parts": ["sem3", "uas"],
   "lab_courses": ["comphys", "netpentest"],
   "courses": ["comptech", "comphys", "netpentest", "ai", "ada", "pdm"],
   "aliases": {

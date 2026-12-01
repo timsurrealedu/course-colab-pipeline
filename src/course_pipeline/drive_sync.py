@@ -188,18 +188,27 @@ def _build_drive_service(token_path: str | Path | None = None, client_secrets: s
     from google.auth.transport.requests import Request  # type: ignore
     from google.oauth2.credentials import Credentials  # type: ignore
 
-    scopes = ["https://www.googleapis.com/auth/drive.readonly"]
+    scopes = ["https://www.googleapis.com/auth/drive"]
     tok_file = Path(token_path or Path.home() / ".config" / "course-colab-pipeline" / "gdrive_token.json")
     creds = Credentials.from_authorized_user_file(str(tok_file), scopes) if tok_file.is_file() else None
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
         tok_file.write_text(creds.to_json(), encoding="utf-8")
     if not creds or not creds.valid:
+        try:
+            import google.auth  # type: ignore
+
+            adc_creds, _ = google.auth.default(scopes=scopes)
+            if adc_creds and adc_creds.valid:
+                creds = adc_creds
+        except Exception:
+            pass
+    if not creds or not creds.valid:
         sec_file = Path(client_secrets or Path.home() / ".config" / "course-colab-pipeline" / "client_secrets.json")
         if not sec_file.is_file():
             raise RuntimeError(
-                f"Private Drive folder requires OAuth credentials at {sec_file} "
-                f"(or run inside Colab / configure rclone)."
+                f"Google Drive API auth required (ADC with drive scope, or OAuth client_secrets at {sec_file}, "
+                f"or rclone remote)."
             )
         from google_auth_oauthlib.flow import InstalledAppFlow  # type: ignore
 
@@ -209,6 +218,228 @@ def _build_drive_service(token_path: str | Path | None = None, client_secrets: s
         tok_file.write_text(creds.to_json(), encoding="utf-8")
 
     return build("drive", "v3", credentials=creds)
+
+
+def _drive_list_children(service: Any, parent_id: str) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    page_token: str | None = None
+    while True:
+        resp = (
+            service.files()
+            .list(
+                q=f"'{parent_id}' in parents and trashed = false",
+                fields="nextPageToken, files(id, name, mimeType, size)",
+                supportsAllDrives=True,
+                includeItemsFromAllDrives=True,
+                pageToken=page_token,
+            )
+            .execute()
+        )
+        results.extend(resp.get("files", []))
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            break
+    return results
+
+
+def _ensure_drive_folder(service: Any, name: str, parent_id: str = "root") -> str:
+    """Find or create a folder inside Google Drive under parent_id."""
+    safe_name = name.replace("'", "\\'")
+    resp = (
+        service.files()
+        .list(
+            q=(
+                f"'{parent_id}' in parents and name = '{safe_name}' "
+                "and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+            ),
+            fields="files(id, name)",
+            supportsAllDrives=True,
+            includeItemsFromAllDrives=True,
+        )
+        .execute()
+    )
+    files = resp.get("files", [])
+    if files:
+        return str(files[0]["id"])
+    created = (
+        service.files()
+        .create(
+            body={"name": name, "mimeType": "application/vnd.google-apps.folder", "parents": [parent_id]},
+            fields="id",
+            supportsAllDrives=True,
+        )
+        .execute()
+    )
+    return str(created["id"])
+
+
+def ensure_google_drive_course_tree(
+    service: Any,
+    drive_path_parts: tuple[str, ...] | list[str],
+    courses: list[str] | tuple[str, ...] | set[str],
+    lab_courses: frozenset[str] | set[str] = DEFAULT_LAB_COURSES,
+) -> dict[str, dict[str, str]]:
+    """Ensure MyDrive/<drive_path_parts>/<course>/{classvids,labvids} exists in Google Drive."""
+    parent_id = "root"
+    for part in drive_path_parts:
+        parent_id = _ensure_drive_folder(service, part, parent_id)
+
+    tree: dict[str, dict[str, str]] = {}
+    for raw in sorted(set(courses)):
+        slug = normalize_course_name(raw)
+        c_id = _ensure_drive_folder(service, slug, parent_id)
+        entry = {"classvids": _ensure_drive_folder(service, "classvids", c_id)}
+        if slug in lab_courses:
+            entry["labvids"] = _ensure_drive_folder(service, "labvids", c_id)
+        tree[slug] = entry
+    return tree
+
+
+def _copy_drive_tree_server_side(
+    service: Any,
+    src_folder_id: str,
+    dest_folder_id: str,
+    *,
+    dry_run: bool = False,
+) -> dict[str, list[str]]:
+    """Server-side copy files/subfolders from src_folder_id to dest_folder_id inside Google Drive."""
+    existing = {item["name"]: item for item in _drive_list_children(service, dest_folder_id)}
+    copied: list[str] = []
+    skipped: list[str] = []
+
+    for item in _drive_list_children(service, src_folder_id):
+        if item["mimeType"] == "application/vnd.google-apps.folder":
+            sub_dest = existing[item["name"]]["id"] if item["name"] in existing else (
+                "dry-run" if dry_run else _ensure_drive_folder(service, item["name"], dest_folder_id)
+            )
+            sub_res = _copy_drive_tree_server_side(service, item["id"], sub_dest, dry_run=dry_run)
+            copied.extend(f"{item['name']}/{p}" for p in sub_res["copied"])
+            skipped.extend(f"{item['name']}/{p}" for p in sub_res["skipped"])
+            continue
+
+        if item["name"] in existing:
+            skipped.append(item["name"])
+            continue
+        if not dry_run:
+            service.files().copy(
+                fileId=item["id"],
+                body={"name": item["name"], "parents": [dest_folder_id]},
+                supportsAllDrives=True,
+            ).execute()
+        copied.append(item["name"])
+    return {"copied": copied, "skipped": skipped}
+
+
+def _upload_public_folder_to_drive(
+    service: Any,
+    url_or_id: str,
+    dest_folder_id: str,
+    *,
+    extensions: frozenset[str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, list[str]]:
+    """Try server-side Drive copy first; fall back to gdown -> MediaFileUpload into Drive."""
+    folder_id = extract_folder_id(url_or_id)
+    try:
+        return _copy_drive_tree_server_side(service, folder_id, dest_folder_id, dry_run=dry_run)
+    except Exception:
+        pass
+
+    import tempfile
+    from googleapiclient.http import MediaFileUpload  # type: ignore
+
+    items = list_public_drive_folder(url_or_id)
+    copied: list[str] = []
+    skipped: list[str] = []
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        for item in items:
+            rel_path = Path(item["path"])
+            if extensions is not None and rel_path.suffix.lower() not in extensions:
+                skipped.append(item["path"])
+                continue
+            parent_id = dest_folder_id
+            for part in rel_path.parent.parts:
+                if part and part != ".":
+                    parent_id = parent_id if dry_run else _ensure_drive_folder(service, part, parent_id)
+            existing = {} if dry_run else {c["name"]: c for c in _drive_list_children(service, parent_id)}
+            if rel_path.name in existing:
+                skipped.append(item["path"])
+                continue
+            if not dry_run:
+                local_file = tmp / rel_path.name
+                _run_gdown_python(
+                    "import sys, gdown; gdown.download(id=sys.argv[1], output=sys.argv[2], quiet=False)",
+                    item["id"],
+                    str(local_file),
+                )
+                media = MediaFileUpload(str(local_file), resumable=True)
+                service.files().create(
+                    body={"name": rel_path.name, "parents": [parent_id]},
+                    media_body=media,
+                    fields="id",
+                ).execute()
+            copied.append(item["path"])
+    return {"copied": copied, "skipped": skipped}
+
+
+def sync_manifest_to_google_drive(
+    manifest_path: str | Path,
+    *,
+    drive_path: tuple[str, ...] | list[str] = ("sem3", "uas"),
+    token_path: str | Path | None = None,
+    client_secrets: str | Path | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Mirror root + explicit Drive folders directly into MyDrive/<drive_path>/<course>/{classvids,labvids}."""
+    cfg = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    lab_courses = frozenset(cfg.get("lab_courses") or DEFAULT_LAB_COURSES)
+    aliases = cfg.get("aliases") or {}
+    courses = cfg.get("courses") or sorted(lab_courses)
+    path_parts = tuple(cfg.get("drive_dest_parts") or drive_path)
+
+    service = _build_drive_service(token_path=token_path, client_secrets=client_secrets)
+    tree = ensure_google_drive_course_tree(service, path_parts, courses, lab_courses=lab_courses)
+
+    explicit_results: list[dict[str, Any]] = []
+    for entry in cfg.get("explicit_folders", []):
+        slug = normalize_course_name(entry["course"], aliases)
+        kind = entry.get("kind") or "classvids"
+        if slug not in tree:
+            tree.update(ensure_google_drive_course_tree(service, path_parts, [slug], lab_courses=lab_courses))
+        dest_id = tree[slug][kind]
+        exts = frozenset(entry["extensions"]) if entry.get("extensions") else None
+        res = _upload_public_folder_to_drive(service, entry["url"], dest_id, extensions=exts, dry_run=dry_run)
+        explicit_results.append({"course": slug, "kind": kind, **res})
+
+    root_results: list[dict[str, Any]] = []
+    if cfg.get("root_folder"):
+        root_id = extract_folder_id(cfg["root_folder"])
+        for child in _drive_list_children(service, root_id):
+            if child["mimeType"] != "application/vnd.google-apps.folder":
+                continue
+            slug = normalize_course_name(child["name"], aliases)
+            if slug not in tree:
+                tree.update(ensure_google_drive_course_tree(service, path_parts, [slug], lab_courses=lab_courses))
+            sub_items = _drive_list_children(service, child["id"])
+            has_subfolders = any(it["mimeType"] == "application/vnd.google-apps.folder" for it in sub_items)
+            if slug in lab_courses and has_subfolders:
+                for sub in sub_items:
+                    if sub["mimeType"] == "application/vnd.google-apps.folder":
+                        kind = classify_stream_kind(sub["name"], slug, lab_courses)
+                        res = _copy_drive_tree_server_side(service, sub["id"], tree[slug][kind], dry_run=dry_run)
+                        root_results.append({"course": slug, "kind": kind, "source": f"{child['name']}/{sub['name']}", **res})
+            else:
+                kind = classify_stream_kind(child["name"], slug, lab_courses)
+                res = _copy_drive_tree_server_side(service, child["id"], tree[slug][kind], dry_run=dry_run)
+                root_results.append({"course": slug, "kind": kind, "source": child["name"], **res})
+
+    return {
+        "drive_dest": "/".join(path_parts),
+        "courses": sorted(tree.keys()),
+        "explicit_results": explicit_results,
+        "root_results": root_results,
+    }
 
 
 def sync_private_drive_root(
@@ -369,12 +600,15 @@ def main() -> int:
     parser.add_argument("--url", help="Single Drive folder URL or ID to sync")
     parser.add_argument("--course", help="Course name/slug for --url (e.g. comphys, comptech)")
     parser.add_argument("--kind", choices=["classvids", "labvids"], default="classvids", help="Target subfolder for --url")
-    parser.add_argument("--dest-root", default=str(DEFAULT_DEST_ROOT), help="Root course output directory")
+    parser.add_argument("--dest", choices=["local", "drive"], default="local", help="Sync destination: local folder or Google Drive MyDrive")
+    parser.add_argument("--dest-root", default=str(DEFAULT_DEST_ROOT), help="Root course output directory (for --dest local)")
     parser.add_argument("--rclone-remote", help="Optional configured rclone remote name for private Drive root")
-    parser.add_argument("--dry-run", action="store_true", help="List folders/files without downloading")
+    parser.add_argument("--dry-run", action="store_true", help="List folders/files without downloading/copying")
     args = parser.parse_args()
 
-    if args.manifest:
+    if args.manifest and args.dest == "drive":
+        result = sync_manifest_to_google_drive(args.manifest, dry_run=args.dry_run)
+    elif args.manifest:
         result = sync_from_manifest(args.manifest, rclone_remote=args.rclone_remote, dry_run=args.dry_run)
     elif args.url and args.course:
         slug = normalize_course_name(args.course)

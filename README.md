@@ -10,10 +10,25 @@ Automated batch ingestion of an entire Google Drive course folder (`.pptx` slide
 ## Drive Sync Automation (`sem3/uas` layout)
 Pull course videos from Google Drive into `<dest_root>/<course>/classvids` (plus `labvids/` for `comphys` and `netpentest`) using `configs/sem3_uas.json`:
 ```bash
-PYTHONPATH=src python3 -m course_pipeline.drive_sync --manifest configs/sem3_uas.json
+# Sync directly inside Google Drive (MyDrive/sem3/uas/...) via server-side copy + upload:
+PYTHONPATH=src python3 -m course_pipeline.drive_sync --manifest configs/sem3_uas.json --dest drive
+
+# Or sync to local disk:
+PYTHONPATH=src python3 -m course_pipeline.drive_sync --manifest configs/sem3_uas.json --dest local
 ```
 - Link-shared folders (e.g. `comphys/labvids`) sync automatically via `gdown` (skipping existing files).
-- Private Drive root folders with subfolders sync via Google Drive API v3 (OAuth `client_secrets.json` / Colab auth) or `--rclone-remote <remote>`.
+- Private Drive root folders and Drive-to-Drive sync use Google Drive API v3 (`~/.config/course-colab-pipeline/gdrive_token.json` / `client_secrets.json`, or Colab auth).
+
+## Headless Colab GPU Runner (No Browser Needed Once Authed)
+1. One-time auth setup on your machine:
+   - Colab CLI (`google-colab-cli`): `colab whoami` (caches refresh token in keyring).
+   - Google Drive API (for reading/writing private Drive folders headlessly): place OAuth `client_secrets.json` at `~/.config/course-colab-pipeline/client_secrets.json` and run `PYTHONPATH=src python3 -m course_pipeline.drive_sync --manifest configs/sem3_uas.json --dest drive --dry-run` once to cache `gdrive_token.json`.
+2. Trigger a full Colab L4 GPU run headlessly (e.g., from task mode):
+   ```bash
+   PYTHONPATH=src python3 -m course_pipeline.colab_runner \
+     --drive-url https://drive.google.com/drive/folders/1qpfoBVcYqWyrfX0HSCC27mf1gkK_Fkoh \
+     --title "Computational Physics Lab" --slug comphys-lab --gpu L4
+   ```
 
 ## Usage
 1. Put your course `.pptx` files and downloaded Zoom `.mp4` recordings in one Google Drive folder, e.g. `MyDrive/Courses/COMP6047/`.

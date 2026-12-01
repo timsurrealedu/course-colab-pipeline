@@ -1,0 +1,280 @@
+"""Headless Google Colab GPU runner using google-colab-cli (no interactive browser needed once authed)."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from course_pipeline.drive_sync import extract_folder_id
+
+REPO_URL = "https://github.com/timsurrealedu/course-colab-pipeline.git"
+DEFAULT_TOKEN_PATH = Path.home() / ".config" / "course-colab-pipeline" / "gdrive_token.json"
+
+
+def check_colab_auth(auth_mode: str = "oauth2") -> tuple[bool, str]:
+    """Check whether google-colab-cli is installed and non-interactively authenticated."""
+    colab_bin = shutil.which("colab")
+    if not colab_bin:
+        return False, "google-colab-cli is not installed. Run: uv tool install google-colab-cli"
+
+    cmd = [colab_bin]
+    if auth_mode == "adc":
+        cmd.append("--auth=adc")
+    cmd.append("sessions")
+    try:
+        proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        return False, "colab CLI timed out waiting for auth."
+    combined = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode != 0 or "visit this URL" in combined or "Enter the authorization code" in combined:
+        return False, (
+            "Colab CLI is not authenticated yet. Authorize once in a browser via `colab whoami` "
+            "(or `gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/cloud-platform,"
+            "https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/colaboratory` with --auth=adc)."
+        )
+    return True, combined or "authenticated"
+
+
+def render_colab_job_script(
+    *,
+    course_title: str,
+    course_slug: str,
+    drive_folder_url: str | None = None,
+    drive_output_folder_id: str | None = None,
+    gdrive_token_json: str | None = None,
+    whisper_model: str = "large-v3",
+    vlm_model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
+) -> str:
+    """Generate a self-contained Python script to execute on a Colab GPU runtime."""
+    folder_id = extract_folder_id(drive_folder_url) if drive_folder_url else ""
+    out_folder_id = extract_folder_id(drive_output_folder_id) if drive_output_folder_id else ""
+    cfg = {
+        "repo_url": REPO_URL,
+        "course_title": course_title,
+        "course_slug": course_slug,
+        "drive_folder_id": folder_id,
+        "drive_output_folder_id": out_folder_id,
+        "gdrive_token_json": gdrive_token_json or "",
+        "whisper_model": whisper_model,
+        "vlm_model": vlm_model,
+    }
+    return f'''import gc, json, os, re, subprocess, sys
+from dataclasses import asdict
+from pathlib import Path
+
+CFG = {json.dumps(cfg, indent=2)}
+
+def run(cmd):
+    subprocess.run(cmd, check=True)
+
+run(["apt-get", "-qq", "update"])
+run(["apt-get", "-qq", "install", "-y", "libreoffice", "poppler-utils", "ffmpeg"])
+run([
+    sys.executable, "-m", "pip", "install", "-q",
+    "faster-whisper", "python-pptx", "opencv-python-headless", "pillow",
+    "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils",
+    "gdown", "google-api-python-client", "google-auth-oauthlib",
+])
+
+repo_dir = Path("/content/course-colab-pipeline")
+if repo_dir.is_dir():
+    run(["git", "-C", str(repo_dir), "pull", "--ff-only"])
+else:
+    run(["git", "clone", CFG["repo_url"], str(repo_dir)])
+sys.path.insert(0, str(repo_dir / "src"))
+
+from faster_whisper import WhisperModel
+import torch
+from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+from qwen_vl_utils import process_vision_info
+
+from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response
+from course_pipeline.drive_sync import sync_private_drive_root, sync_public_folder
+from course_pipeline.metro_export import export_to_metro_guide
+from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
+from course_pipeline.qa_index import build_course_index
+from course_pipeline.video_frames import extract_unique_keyframes
+
+work_dir = Path("/content/course_work")
+input_dir = work_dir / "input"
+out_dir = work_dir / "output"
+cache_dir = out_dir / "_cache"
+for d in (input_dir, out_dir, cache_dir):
+    d.mkdir(parents=True, exist_ok=True)
+
+token_path = None
+if CFG["gdrive_token_json"]:
+    token_path = work_dir / "gdrive_token.json"
+    token_path.write_text(CFG["gdrive_token_json"], encoding="utf-8")
+
+if CFG["drive_folder_id"]:
+    if token_path:
+        sync_private_drive_root(CFG["drive_folder_id"], input_dir, token_path=token_path)
+    else:
+        sync_public_folder(CFG["drive_folder_id"], input_dir)
+
+slides_data = []
+for pptx in sorted(input_dir.rglob("*.pptx")):
+    pngs = render_pptx_to_pngs(pptx, cache_dir / "slide_pngs" / pptx.stem)
+    for idx, sl in enumerate(extract_pptx_text(pptx)):
+        slides_data.append({{
+            "source_file": sl.source_file,
+            "slide_number": sl.slide_number,
+            "title": sl.title,
+            "body_lines": sl.body_lines,
+            "speaker_notes": sl.speaker_notes,
+            "image_path": str(pngs[idx]) if idx < len(pngs) else None,
+        }})
+
+whisper = WhisperModel(CFG["whisper_model"], device="cuda", compute_type="float16")
+transcript_segments, keyframes = [], []
+for mp4 in sorted(input_dir.rglob("*.mp4")):
+    tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{{mp4.parent.name}}_{{mp4.stem}}").strip("_")
+    try:
+        raw_segs, _ = whisper.transcribe(str(mp4), vad_filter=True)
+    except TypeError:
+        import numpy as np
+        pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(mp4), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
+        raw_segs, _ = whisper.transcribe(np.frombuffer(pcm, dtype=np.float32), vad_filter=True)
+    for seg in raw_segs:
+        if seg.text.strip():
+            transcript_segments.append({{
+                "source_video": mp4.name,
+                "start_sec": round(seg.start, 2),
+                "end_sec": round(seg.end, 2),
+                "text": seg.text.strip(),
+            }})
+    kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=1.0, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=2.0)
+    keyframes.extend(kfs)
+
+del whisper
+gc.collect()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
+
+vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
+processor = AutoProcessor.from_pretrained(CFG["vlm_model"])
+gui_steps, whiteboards = [], []
+for kf in keyframes:
+    nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
+    has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
+    frame_note = "Image 1 is the previous screen state; Image 2 is the new state. Compare them carefully. " if has_prev else ""
+    prompt = (
+        f"{{frame_note}}Return valid JSON only with keys: kind, app_or_topic, summary, details, key_concept. "
+        "kind must be one of: GUI_DEMO, WHITEBOARD, SLIDE_ANNOTATED, SLIDE, OTHER. "
+        f"Spoken context (+/-20s): {{nearby[:800]}}"
+    )
+    content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
+    messages = [{{"role": "user", "content": content}}]
+    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    img_in, vid_in = process_vision_info(messages)
+    inputs = processor(text=[text], images=img_in, videos=vid_in, padding=True, return_tensors="pt").to("cuda")
+    with torch.inference_mode():
+        out_ids = vlm.generate(**inputs, max_new_tokens=380)
+    answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
+    parsed = parse_vlm_response(answer)
+    if parsed["kind"] == "GUI_DEMO":
+        gui_steps.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "app_name": parsed["app_or_topic"] or "App", "instructions": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+    elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
+        whiteboards.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "topic": parsed["app_or_topic"] or "Whiteboard", "transcription": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+
+bundle = build_course_bundle(CFG["course_title"], CFG["course_slug"], slides_data, transcript_segments, gui_steps, whiteboards)
+(out_dir / "course_bundle.json").write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
+build_course_index(bundle, out_dir / "course_kb.sqlite")
+metro_dir = export_to_metro_guide(bundle, out_dir / CFG["course_slug"])
+
+if token_path and CFG["drive_output_folder_id"]:
+    from googleapiclient.http import MediaFileUpload
+    from course_pipeline.drive_sync import _build_drive_service, _ensure_drive_folder
+    svc = _build_drive_service(token_path=token_path)
+    def upload_dir(local_d: Path, parent_id: str):
+        for p in sorted(local_d.iterdir()):
+            if p.name == "_cache":
+                continue
+            if p.is_dir():
+                upload_dir(p, _ensure_drive_folder(svc, p.name, parent_id))
+            else:
+                svc.files().create(body={{"name": p.name, "parents": [parent_id]}}, media_body=MediaFileUpload(str(p), resumable=True), fields="id").execute()
+    upload_dir(out_dir, CFG["drive_output_folder_id"])
+
+print("COLAB_DONE", json.dumps({{"slides": len(slides_data), "segments": len(transcript_segments), "keyframes": len(keyframes), "gui_steps": len(gui_steps), "whiteboards": len(whiteboards), "metro_dir": str(metro_dir)}}))
+'''
+
+
+def run_on_colab(
+    *,
+    course_title: str,
+    course_slug: str,
+    drive_folder_url: str,
+    drive_output_folder_id: str | None = None,
+    gpu: str = "L4",
+    auth_mode: str = "oauth2",
+    token_path: str | Path = DEFAULT_TOKEN_PATH,
+) -> subprocess.CompletedProcess[str]:
+    """Provision a Colab GPU VM via google-colab-cli, execute the multimodal pipeline, and tear down."""
+    ok, msg = check_colab_auth(auth_mode=auth_mode)
+    if not ok:
+        raise RuntimeError(msg)
+
+    tok_json = Path(token_path).read_text(encoding="utf-8") if Path(token_path).is_file() else None
+    script_src = render_colab_job_script(
+        course_title=course_title,
+        course_slug=course_slug,
+        drive_folder_url=drive_folder_url,
+        drive_output_folder_id=drive_output_folder_id,
+        gdrive_token_json=tok_json,
+    )
+
+    colab_bin = shutil.which("colab") or "colab"
+    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False, encoding="utf-8") as tmp:
+        tmp.write(script_src)
+        script_path = Path(tmp.name)
+
+    try:
+        cmd = [colab_bin]
+        if auth_mode == "adc":
+            cmd.append("--auth=adc")
+        cmd.extend(["run", "--gpu", gpu, str(script_path)])
+        return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, text=True, capture_output=True)
+    finally:
+        script_path.unlink(missing_ok=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Run course-colab-pipeline headlessly on Google Colab GPU.")
+    parser.add_argument("--check-auth", action="store_true", help="Verify Colab CLI auth status without starting a VM")
+    parser.add_argument("--auth-mode", choices=["oauth2", "adc"], default="oauth2")
+    parser.add_argument("--drive-url", help="Source Google Drive folder URL or ID")
+    parser.add_argument("--drive-out-id", help="Optional destination Google Drive folder ID for outputs")
+    parser.add_argument("--title", default="Course Study Guide")
+    parser.add_argument("--slug", default="course-guide")
+    parser.add_argument("--gpu", default="L4", choices=["T4", "L4", "G4", "A100", "H100"])
+    args = parser.parse_args()
+
+    if args.check_auth:
+        ok, msg = check_colab_auth(args.auth_mode)
+        print(msg)
+        return 0 if ok else 1
+
+    if not args.drive_url:
+        parser.error("--drive-url is required unless --check-auth is used.")
+        return 2
+
+    proc = run_on_colab(
+        course_title=args.title,
+        course_slug=args.slug,
+        drive_folder_url=args.drive_url,
+        drive_output_folder_id=args.drive_out_id,
+        gpu=args.gpu,
+        auth_mode=args.auth_mode,
+    )
+    print(proc.stdout)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
