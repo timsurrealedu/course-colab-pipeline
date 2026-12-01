@@ -74,6 +74,13 @@ def run(cmd, env=None, timeout=None):
     subprocess.run(cmd, env=merged_env, timeout=timeout, check=True)
 
 print("[colab_job] Checking/installing missing Python packages...", flush=True)
+# Avoid 60s Colab userdata timeout when running headlessly via colab-cli
+try:
+    import google.colab.userdata as _ud  # type: ignore
+    _ud.get = lambda *a, **kw: None
+except Exception:
+    pass
+
 needed_pkgs = [
     ("faster_whisper", "faster-whisper"),
     ("pptx", "python-pptx"),
@@ -147,28 +154,70 @@ print(f"[colab_job] Extracted {{len(slides_data)}} slides.", flush=True)
 mp4_files = sorted(input_dir.rglob("*.mp4"))
 transcript_segments, keyframes = [], []
 if mp4_files:
+    import ctypes, glob, site
+    for sp in site.getsitepackages():
+        for so_pat in ("nvidia/cublas/lib/libcublas*.so*", "nvidia/cudnn/lib/libcudnn*.so*"):
+            for so_path in sorted(glob.glob(f"{{sp}}/{{so_pat}}")):
+                try:
+                    ctypes.CDLL(so_path, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+
     print(f"[colab_job] Loading faster-whisper ({{CFG['whisper_model']}}) for {{len(mp4_files)}} videos...", flush=True)
-    whisper = WhisperModel(CFG["whisper_model"], device="cuda", compute_type="float16")
+    whisper = None
+    asr_pipe = None
+    try:
+        whisper = WhisperModel(CFG["whisper_model"], device="cuda", compute_type="float16")
+        # Probe tiny buffer so missing libcublas.so.12 triggers fallback before the loop
+        import numpy as _np
+        list(whisper.transcribe(_np.zeros(16000, dtype=_np.float32))[0])
+    except Exception as w_exc:
+        print(f"[colab_job] faster-whisper CUDA unavailable ({{w_exc}}); falling back to PyTorch Whisper...", flush=True)
+        whisper = None
+        from transformers import pipeline as hf_pipeline
+        asr_pipe = hf_pipeline(
+            "automatic-speech-recognition",
+            model="openai/whisper-large-v3-turbo",
+            torch_dtype=torch.float16,
+            device="cuda",
+        )
+
     for mp4 in mp4_files:
         tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{{mp4.parent.name}}_{{mp4.stem}}").strip("_")
-        try:
-            raw_segs, _ = whisper.transcribe(str(mp4), vad_filter=True)
-        except TypeError:
+        if whisper is not None:
+            try:
+                raw_segs, _ = whisper.transcribe(str(mp4), vad_filter=True)
+            except TypeError:
+                import numpy as np
+                pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(mp4), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
+                raw_segs, _ = whisper.transcribe(np.frombuffer(pcm, dtype=np.float32), vad_filter=True)
+            for seg in raw_segs:
+                if seg.text.strip():
+                    transcript_segments.append({{
+                        "source_video": mp4.name,
+                        "start_sec": round(seg.start, 2),
+                        "end_sec": round(seg.end, 2),
+                        "text": seg.text.strip(),
+                    }})
+        else:
             import numpy as np
             pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(mp4), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
-            raw_segs, _ = whisper.transcribe(np.frombuffer(pcm, dtype=np.float32), vad_filter=True)
-        for seg in raw_segs:
-            if seg.text.strip():
-                transcript_segments.append({{
-                    "source_video": mp4.name,
-                    "start_sec": round(seg.start, 2),
-                    "end_sec": round(seg.end, 2),
-                    "text": seg.text.strip(),
-                }})
+            audio_arr = np.frombuffer(pcm, dtype=np.float32)
+            out = asr_pipe(audio_arr, chunk_length_s=30, batch_size=8, return_timestamps=True)
+            for ch in out.get("chunks", []):
+                txt = (ch.get("text") or "").strip()
+                ts = ch.get("timestamp") or (0.0, 0.0)
+                if txt:
+                    transcript_segments.append({{
+                        "source_video": mp4.name,
+                        "start_sec": round(float(ts[0] or 0.0), 2),
+                        "end_sec": round(float(ts[1] or ts[0] or 0.0), 2),
+                        "text": txt,
+                    }})
         kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=0.5, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=8.0)
         keyframes.extend(kfs)
         print(f"Transcribed & keyframed {{mp4.name}}: {{len(kfs)}} keyframes", flush=True)
-    del whisper
+    del whisper, asr_pipe
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
