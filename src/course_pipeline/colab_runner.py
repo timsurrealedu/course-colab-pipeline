@@ -89,21 +89,6 @@ if missing:
     print("[colab_job] Installing:", missing, flush=True)
     run([sys.executable, "-m", "pip", "install", "--no-input", *missing])
 
-import shutil as _shutil
-if not (_shutil.which("soffice") and _shutil.which("pdftoppm")):
-    print("[colab_job] Installing libreoffice-impress + poppler-utils (non-interactive)...", flush=True)
-    try:
-        apt_env = {{"DEBIAN_FRONTEND": "noninteractive"}}
-        run(["apt-get", "-qq", "update"], env=apt_env, timeout=120)
-        run([
-            "apt-get", "-qq", "install", "-y", "--no-install-recommends",
-            "-o", "Dpkg::Options::=--force-confdef",
-            "-o", "Dpkg::Options::=--force-confold",
-            "libreoffice-impress", "poppler-utils",
-        ], env=apt_env, timeout=240)
-    except Exception as apt_exc:
-        print("[colab_job] Skipping slide PNG renderer (apt timeout/error):", apt_exc, flush=True)
-
 print("[colab_job] Packages ready. Syncing repo...", flush=True)
 
 repo_dir = Path("/content/course-colab-pipeline")
@@ -138,6 +123,7 @@ if CFG["gdrive_token_json"]:
     token_path.write_text(CFG["gdrive_token_json"], encoding="utf-8")
 
 if CFG["drive_folder_id"]:
+    print(f"[colab_job] Pulling Drive folder {{CFG['drive_folder_id']}}...", flush=True)
     if token_path:
         pulled = download_drive_folder_tree(CFG["drive_folder_id"], input_dir, token_path=token_path)
         print("Pulled from Drive:", len(pulled), "files", flush=True)
@@ -156,68 +142,71 @@ for pptx in sorted(input_dir.rglob("*.pptx")):
             "speaker_notes": sl.speaker_notes,
             "image_path": str(pngs[idx]) if idx < len(pngs) else None,
         }})
+print(f"[colab_job] Extracted {{len(slides_data)}} slides.", flush=True)
 
-whisper = WhisperModel(CFG["whisper_model"], device="cuda", compute_type="float16")
+mp4_files = sorted(input_dir.rglob("*.mp4"))
 transcript_segments, keyframes = [], []
-for mp4 in sorted(input_dir.rglob("*.mp4")):
-    tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{{mp4.parent.name}}_{{mp4.stem}}").strip("_")
-    try:
-        raw_segs, _ = whisper.transcribe(str(mp4), vad_filter=True)
-    except TypeError:
-        import numpy as np
-        pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(mp4), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
-        raw_segs, _ = whisper.transcribe(np.frombuffer(pcm, dtype=np.float32), vad_filter=True)
-    for seg in raw_segs:
-        if seg.text.strip():
-            transcript_segments.append({{
-                "source_video": mp4.name,
-                "start_sec": round(seg.start, 2),
-                "end_sec": round(seg.end, 2),
-                "text": seg.text.strip(),
-            }})
-    kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=0.5, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=8.0)
-    keyframes.extend(kfs)
-    print(f"Transcribed & keyframed {{mp4.name}}: {{len(kfs)}} keyframes", flush=True)
+if mp4_files:
+    print(f"[colab_job] Loading faster-whisper ({{CFG['whisper_model']}}) for {{len(mp4_files)}} videos...", flush=True)
+    whisper = WhisperModel(CFG["whisper_model"], device="cuda", compute_type="float16")
+    for mp4 in mp4_files:
+        tag = re.sub(r"[^a-zA-Z0-9_-]+", "_", f"{{mp4.parent.name}}_{{mp4.stem}}").strip("_")
+        try:
+            raw_segs, _ = whisper.transcribe(str(mp4), vad_filter=True)
+        except TypeError:
+            import numpy as np
+            pcm = subprocess.check_output(["ffmpeg", "-v", "error", "-i", str(mp4), "-f", "f32le", "-ac", "1", "-ar", "16000", "pipe:1"])
+            raw_segs, _ = whisper.transcribe(np.frombuffer(pcm, dtype=np.float32), vad_filter=True)
+        for seg in raw_segs:
+            if seg.text.strip():
+                transcript_segments.append({{
+                    "source_video": mp4.name,
+                    "start_sec": round(seg.start, 2),
+                    "end_sec": round(seg.end, 2),
+                    "text": seg.text.strip(),
+                }})
+        kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=0.5, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=8.0)
+        keyframes.extend(kfs)
+        print(f"Transcribed & keyframed {{mp4.name}}: {{len(kfs)}} keyframes", flush=True)
+    del whisper
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
 
-del whisper
-gc.collect()
-if torch.cuda.is_available():
-    torch.cuda.empty_cache()
-
-vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
-print(f"GPU VRAM: {{vram_gb:.1f}} GB", flush=True)
-if vram_gb < 20:
-    bnb_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
-    vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], quantization_config=bnb_cfg, device_map="auto")
-else:
-    vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
-processor = AutoProcessor.from_pretrained(CFG["vlm_model"])
 gui_steps, whiteboards = [], []
-print(f"Running Qwen-VL on {{len(keyframes)}} keyframes...", flush=True)
-for idx, kf in enumerate(keyframes, start=1):
-    nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
-    has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
-    frame_note = "Image 1 is the previous screen state; Image 2 is the new state. Compare them carefully. " if has_prev else ""
-    prompt = (
-        f"{{frame_note}}Return valid JSON only with keys: kind, app_or_topic, summary, details, key_concept. "
-        "kind must be one of: GUI_DEMO, WHITEBOARD, SLIDE_ANNOTATED, SLIDE, OTHER. "
-        f"Spoken context (+/-20s): {{nearby[:800]}}"
-    )
-    content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
-    messages = [{{"role": "user", "content": content}}]
-    text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    img_in, vid_in = process_vision_info(messages)
-    inputs = processor(text=[text], images=img_in, videos=vid_in, padding=True, return_tensors="pt").to("cuda")
-    with torch.inference_mode():
-        out_ids = vlm.generate(**inputs, max_new_tokens=380)
-    answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
-    parsed = parse_vlm_response(answer)
-    if parsed["kind"] == "GUI_DEMO":
-        gui_steps.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "app_name": parsed["app_or_topic"] or "App", "instructions": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
-    elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
-        whiteboards.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "topic": parsed["app_or_topic"] or "Whiteboard", "transcription": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
-    if idx % 25 == 0 or idx == len(keyframes):
-        print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)
+if keyframes:
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
+    print(f"[colab_job] Loading {{CFG['vlm_model']}} (GPU VRAM: {{vram_gb:.1f}} GB) for {{len(keyframes)}} keyframes...", flush=True)
+    if vram_gb < 20:
+        bnb_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
+        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], quantization_config=bnb_cfg, device_map="auto")
+    else:
+        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
+    processor = AutoProcessor.from_pretrained(CFG["vlm_model"])
+    for idx, kf in enumerate(keyframes, start=1):
+        nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
+        has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
+        frame_note = "Image 1 is the previous screen state; Image 2 is the new state. Compare them carefully. " if has_prev else ""
+        prompt = (
+            f"{{frame_note}}Return valid JSON only with keys: kind, app_or_topic, summary, details, key_concept. "
+            "kind must be one of: GUI_DEMO, WHITEBOARD, SLIDE_ANNOTATED, SLIDE, OTHER. "
+            f"Spoken context (+/-20s): {{nearby[:800]}}"
+        )
+        content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
+        messages = [{{"role": "user", "content": content}}]
+        text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+        img_in, vid_in = process_vision_info(messages)
+        inputs = processor(text=[text], images=img_in, videos=vid_in, padding=True, return_tensors="pt").to("cuda")
+        with torch.inference_mode():
+            out_ids = vlm.generate(**inputs, max_new_tokens=380)
+        answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
+        parsed = parse_vlm_response(answer)
+        if parsed["kind"] == "GUI_DEMO":
+            gui_steps.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "app_name": parsed["app_or_topic"] or "App", "instructions": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+        elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
+            whiteboards.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "topic": parsed["app_or_topic"] or "Whiteboard", "transcription": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+        if idx % 25 == 0 or idx == len(keyframes):
+            print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)
 
 bundle = build_course_bundle(CFG["course_title"], CFG["course_slug"], slides_data, transcript_segments, gui_steps, whiteboards)
 (out_dir / "course_bundle.json").write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
