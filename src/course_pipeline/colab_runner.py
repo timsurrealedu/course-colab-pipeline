@@ -71,6 +71,7 @@ CFG = {json.dumps(cfg, indent=2)}
 def run(cmd):
     subprocess.run(cmd, check=True)
 
+print("[colab_job] Installing system and Python packages...", flush=True)
 run(["apt-get", "-qq", "update"])
 run(["apt-get", "-qq", "install", "-y", "libreoffice", "poppler-utils", "ffmpeg"])
 run([
@@ -79,6 +80,7 @@ run([
     "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils",
     "gdown", "google-api-python-client", "google-auth-oauthlib",
 ])
+print("[colab_job] Packages installed. Syncing repo...", flush=True)
 
 repo_dir = Path("/content/course-colab-pipeline")
 if repo_dir.is_dir():
@@ -149,7 +151,7 @@ for mp4 in sorted(input_dir.rglob("*.mp4")):
                 "end_sec": round(seg.end, 2),
                 "text": seg.text.strip(),
             }})
-    kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=0.5, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=4.0)
+    kfs = extract_unique_keyframes(mp4, cache_dir / "keyframes" / tag, sample_fps=0.5, diff_threshold=0.045, patch_threshold=0.08, min_gap_sec=8.0)
     keyframes.extend(kfs)
     print(f"Transcribed & keyframed {{mp4.name}}: {{len(kfs)}} keyframes", flush=True)
 
@@ -255,7 +257,7 @@ def run_on_colab(
             cmd = [colab_bin]
             if auth_mode == "adc":
                 cmd.append("--auth=adc")
-            cmd.extend(["run", "--gpu", candidate_gpu, str(script_path)])
+            cmd.extend(["run", "--timeout", "0", "--gpu", candidate_gpu, str(script_path)])
             print(f"[colab_runner] Trying Colab GPU: {candidate_gpu}", flush=True)
             try:
                 return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, text=True, capture_output=capture_output)
