@@ -89,7 +89,7 @@ sys.path.insert(0, str(repo_dir / "src"))
 
 from faster_whisper import WhisperModel
 import torch
-from transformers import Qwen2_5_VLForConditionalGeneration, AutoProcessor
+from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
 from qwen_vl_utils import process_vision_info
 
 from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response
@@ -158,7 +158,13 @@ gc.collect()
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
 
-vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
+vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
+print(f"GPU VRAM: {{vram_gb:.1f}} GB", flush=True)
+if vram_gb < 20:
+    bnb_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
+    vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], quantization_config=bnb_cfg, device_map="auto")
+else:
+    vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(CFG["vlm_model"], torch_dtype=torch.bfloat16, device_map="auto")
 processor = AutoProcessor.from_pretrained(CFG["vlm_model"])
 gui_steps, whiteboards = [], []
 print(f"Running Qwen-VL on {{len(keyframes)}} keyframes...", flush=True)
@@ -221,6 +227,7 @@ def run_on_colab(
     gpu: str = "L4",
     auth_mode: str = "oauth2",
     token_path: str | Path = DEFAULT_TOKEN_PATH,
+    capture_output: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Provision a Colab GPU VM via google-colab-cli, execute the multimodal pipeline, and tear down."""
     ok, msg = check_colab_auth(auth_mode=auth_mode)
@@ -241,12 +248,25 @@ def run_on_colab(
         tmp.write(script_src)
         script_path = Path(tmp.name)
 
+    gpu_candidates = ["L4", "A100", "T4"] if gpu == "auto" else [g.strip() for g in gpu.split(",") if g.strip()]
     try:
-        cmd = [colab_bin]
-        if auth_mode == "adc":
-            cmd.append("--auth=adc")
-        cmd.extend(["run", "--gpu", gpu, str(script_path)])
-        return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, text=True, capture_output=True)
+        last_exc: Exception | None = None
+        for candidate_gpu in gpu_candidates:
+            cmd = [colab_bin]
+            if auth_mode == "adc":
+                cmd.append("--auth=adc")
+            cmd.extend(["run", "--gpu", candidate_gpu, str(script_path)])
+            print(f"[colab_runner] Trying Colab GPU: {candidate_gpu}", flush=True)
+            try:
+                return subprocess.run(cmd, stdin=subprocess.DEVNULL, check=True, text=True, capture_output=capture_output)
+            except subprocess.CalledProcessError as exc:
+                last_exc = exc
+                if len(gpu_candidates) > 1:
+                    print(f"[colab_runner] {candidate_gpu} failed (exit {exc.returncode}); trying next GPU...", flush=True)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
     finally:
         script_path.unlink(missing_ok=True)
 
@@ -259,7 +279,7 @@ def main() -> int:
     parser.add_argument("--drive-out-id", help="Optional destination Google Drive folder ID for outputs")
     parser.add_argument("--title", default="Course Study Guide")
     parser.add_argument("--slug", default="course-guide")
-    parser.add_argument("--gpu", default="L4", choices=["T4", "L4", "G4", "A100", "H100"])
+    parser.add_argument("--gpu", default="auto", help="Colab GPU (auto tries L4->A100->T4, or specify T4/L4/G4/A100/H100)")
     args = parser.parse_args()
 
     if args.check_auth:
@@ -278,8 +298,10 @@ def main() -> int:
         drive_output_folder_id=args.drive_out_id,
         gpu=args.gpu,
         auth_mode=args.auth_mode,
+        capture_output=False,
     )
-    print(proc.stdout)
+    if proc.stdout:
+        print(proc.stdout)
     return 0
 
 
