@@ -2,7 +2,7 @@
 
 - **Repo / Remote:** `https://github.com/timsurrealedu/course-colab-pipeline` (`git@github.com:timsurrealedu/course-colab-pipeline.git`)
 - **Primary OS:** `Either`
-- **Last Edited On:** `Arch` (`2026-12-01 20:56`)
+- **Last Edited On:** `Arch` (`2026-12-02 01:06`)
 - **Branch:** `main`
 - **Git Status:** `pushed` (`main` @ GitHub)
-- **Next / Notes:** `Added Google Drive-to-Drive sync (sync_manifest_to_google_drive / --dest drive) and headless google-colab-cli GPU runner (colab_runner.py), plus installed google-colab-cli 0.8.0 locally. All 11/11 tests pass. Blocked only on one-time user OAuth consent for colab CLI (colab whoami) and Drive API (client_secrets.json -> gdrive_token.json) so remote phone/task-mode runs can copy into MyDrive/sem3/uas and spin up Colab L4 GPUs autonomously.`
+- **Next / Notes:** `End-to-end Colab T4 run succeeded on UNI/BINUS/SEM3/UAS/ComPhys (182 slides, 2109 Whisper large-v3 segments, 411 keyframes, 198 GUI steps, 7 whiteboards/annotated slides) and uploaded outputs to Drive _metro_export (1VSztw1QzZ8lwvU_1uRr6IkMRgYzpGJkA); built comphys-uas.html locally (0 errors). Added labeled key-value VLM fallback & <=18-char data-short fix for clean 3B parsing. Ready to run remaining courses (CompTech, NetPenTest, ADA, AI).`

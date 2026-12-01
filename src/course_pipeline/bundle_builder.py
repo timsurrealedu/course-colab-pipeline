@@ -45,8 +45,17 @@ def parse_vlm_response(raw_text: str) -> dict[str, str]:
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
+    fields: dict[str, str] = {}
+    for ln in cleaned.splitlines():
+        m = re.match(r"^\s*(kind|app_or_topic|topic|app_name|summary|details|key_concept)\s*:\s*(.+)$", ln, re.IGNORECASE)
+        if m:
+            fields[m.group(1).lower()] = m.group(2).strip().strip('"')
+
     upper = cleaned.upper()
-    if "GUI_DEMO" in upper:
+    raw_kind = fields.get("kind", "").upper()
+    if raw_kind in VALID_KINDS:
+        kind = raw_kind
+    elif "GUI_DEMO" in upper:
         kind = "GUI_DEMO"
     elif "WHITEBOARD" in upper:
         kind = "WHITEBOARD"
@@ -57,13 +66,13 @@ def parse_vlm_response(raw_text: str) -> dict[str, str]:
     else:
         kind = "OTHER"
 
-    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), "")
+    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().startswith("```")), "")
     return {
         "kind": kind,
-        "app_or_topic": "Classroom App" if kind == "GUI_DEMO" else "Whiteboard",
-        "summary": first_line[:160],
-        "details": cleaned,
-        "key_concept": "",
+        "app_or_topic": fields.get("app_or_topic") or fields.get("topic") or fields.get("app_name") or ("Classroom App" if kind == "GUI_DEMO" else "Whiteboard"),
+        "summary": fields.get("summary") or first_line[:160],
+        "details": fields.get("details") or cleaned,
+        "key_concept": fields.get("key_concept") or "",
     }
 
 
@@ -172,7 +181,7 @@ def build_course_bundle(
             notes_sample = next((s["speaker_notes"] for s in deck_slides if s.get("speaker_notes")), "")
             body_sample = " ".join(lead.get("body_lines", [])[:2])
             slide_stations.append({
-                "short": re.sub(r"\.[^.]+$", "", deck_name)[:28],
+                "short": re.sub(r"\.[^.]+$", "", deck_name)[:18].strip(),
                 "title": lead.get("title") or deck_name,
                 "bigidea": body_sample or f"Slide deck {deck_name} ({len(deck_slides)} slides).",
                 "term": lead.get("title") or deck_name,

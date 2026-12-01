@@ -241,8 +241,12 @@ if keyframes:
         has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
         frame_note = "Image 1 is the previous screen state; Image 2 is the new state. Compare them carefully. " if has_prev else ""
         prompt = (
-            f"{{frame_note}}Return valid JSON only with keys: kind, app_or_topic, summary, details, key_concept. "
-            "kind must be one of: GUI_DEMO, WHITEBOARD, SLIDE_ANNOTATED, SLIDE, OTHER. "
+            f"{{frame_note}}Respond with exactly these 5 labeled lines (no markdown fences):\\n"
+            "kind: GUI_DEMO | WHITEBOARD | SLIDE_ANNOTATED | SLIDE | OTHER\\n"
+            "app_or_topic: <app name or whiteboard topic>\\n"
+            "summary: <one-sentence summary>\\n"
+            "details: <menus/buttons clicked, commands typed, or equations/diagrams observed>\\n"
+            "key_concept: <short concept name>\\n"
             f"Spoken context (+/-20s): {{nearby[:800]}}"
         )
         content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
