@@ -63,25 +63,48 @@ def render_colab_job_script(
         "whisper_model": whisper_model,
         "vlm_model": vlm_model,
     }
-    return f'''import gc, json, os, re, subprocess, sys
+    return f'''import gc, importlib.util, json, os, re, subprocess, sys
 from dataclasses import asdict
 from pathlib import Path
 
 CFG = {json.dumps(cfg, indent=2)}
 
-def run(cmd):
-    subprocess.run(cmd, check=True)
+def run(cmd, env=None, timeout=None):
+    merged_env = {{**os.environ, **(env or {{}})}}
+    subprocess.run(cmd, env=merged_env, timeout=timeout, check=True)
 
-print("[colab_job] Installing system and Python packages...", flush=True)
-run(["apt-get", "-qq", "update"])
-run(["apt-get", "-qq", "install", "-y", "libreoffice", "poppler-utils", "ffmpeg"])
-run([
-    sys.executable, "-m", "pip", "install", "-q",
-    "faster-whisper", "python-pptx", "opencv-python-headless", "pillow",
-    "transformers", "accelerate", "bitsandbytes", "qwen-vl-utils",
-    "gdown", "google-api-python-client", "google-auth-oauthlib",
-])
-print("[colab_job] Packages installed. Syncing repo...", flush=True)
+print("[colab_job] Checking/installing missing Python packages...", flush=True)
+needed_pkgs = [
+    ("faster_whisper", "faster-whisper"),
+    ("pptx", "python-pptx"),
+    ("cv2", "opencv-python-headless"),
+    ("bitsandbytes", "bitsandbytes"),
+    ("qwen_vl_utils", "qwen-vl-utils"),
+    ("gdown", "gdown"),
+    ("googleapiclient", "google-api-python-client"),
+    ("google_auth_oauthlib", "google-auth-oauthlib"),
+]
+missing = [pip_name for mod, pip_name in needed_pkgs if importlib.util.find_spec(mod) is None]
+if missing:
+    print("[colab_job] Installing:", missing, flush=True)
+    run([sys.executable, "-m", "pip", "install", "--no-input", *missing])
+
+import shutil as _shutil
+if not (_shutil.which("soffice") and _shutil.which("pdftoppm")):
+    print("[colab_job] Installing libreoffice-impress + poppler-utils (non-interactive)...", flush=True)
+    try:
+        apt_env = {{"DEBIAN_FRONTEND": "noninteractive"}}
+        run(["apt-get", "-qq", "update"], env=apt_env, timeout=120)
+        run([
+            "apt-get", "-qq", "install", "-y", "--no-install-recommends",
+            "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold",
+            "libreoffice-impress", "poppler-utils",
+        ], env=apt_env, timeout=240)
+    except Exception as apt_exc:
+        print("[colab_job] Skipping slide PNG renderer (apt timeout/error):", apt_exc, flush=True)
+
+print("[colab_job] Packages ready. Syncing repo...", flush=True)
 
 repo_dir = Path("/content/course-colab-pipeline")
 if repo_dir.is_dir():
