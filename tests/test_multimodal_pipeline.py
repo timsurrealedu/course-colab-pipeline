@@ -64,11 +64,48 @@ class TestMultimodalPipeline(unittest.TestCase):
         self.assertEqual(fallback["kind"], "GUI_DEMO")
         self.assertIn("VS Code", fallback["details"])
 
+    def test_parse_vlm_response_normalizes_and_clamps_marks(self) -> None:
+        grounded = json.dumps({
+            "kind": "GUI_DEMO",
+            "app_or_topic": "Excel",
+            "action_title": "Enter resistor value in E1",
+            "summary": "Sets R1 = 2 ohm in cell E1.",
+            "details": "Select E1 and type Resistor_load1.",
+            "key_concept": "Load Resistor",
+            "cmd": "Resistor_load1",
+            "trap": "Do not leave E1 blank.",
+            "marks": [
+                {"kind": "box", "label": "Cell E1", "box_2d": [0, 0, 80, 120], "role": "v"},
+                {"kind": "circle", "label": "Run", "box_2d": [940, 940, 1000, 1000]},
+                {"kind": "box", "label": "Degenerate", "box_2d": [10, 10, 12, 12]},
+                {"kind": "arrow", "label": "Flow", "from": [5, 500], "to": [995, 500]},
+            ],
+            "hotspot": {"q": "Click Cell E1", "box_2d": [0, 0, 80, 120], "ok": "Yes", "hint": "Top left"},
+            "check": {"q": "Which column holds load?", "correct": "Column E", "wrong": "Column A"},
+        })
+        parsed = parse_vlm_response(grounded)
+        self.assertEqual(parsed["cmd"], "Resistor_load1")
+        self.assertEqual(parsed["trap"], "Do not leave E1 blank.")
+        # Degenerate 2x2 box dropped; 3 marks remain
+        self.assertEqual(len(parsed["marks"]), 3)
+        box_m, circ_m, arr_m = parsed["marks"]
+        self.assertGreaterEqual(box_m["x"], 12.0)
+        self.assertGreaterEqual(box_m["y"], 12.0)
+        self.assertLessEqual(circ_m["x"] + circ_m["r"], 988.0)
+        self.assertLessEqual(circ_m["y"] + circ_m["r"], 988.0)
+        self.assertEqual(arr_m["from"][0], 12.0)
+        self.assertEqual(arr_m["to"][0], 988.0)
+        self.assertIsNotNone(parsed["hotspot"])
+        self.assertGreaterEqual(parsed["hotspot"]["target"][0], 12.0)
+        self.assertEqual(parsed["check"]["correct"], "Column E")
+
     def test_build_bundle_splits_two_hour_lecture_and_exports(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
-            img_path = tmp / "wb.png"
+            img_path = tmp / "gui.png"
+            wb_path = tmp / "wb.png"
             cv2.imwrite(str(img_path), np.zeros((120, 160, 3), dtype=np.uint8))
+            cv2.imwrite(str(wb_path), np.full((120, 160, 3), 240, dtype=np.uint8))
 
             slides = [
                 {
@@ -104,7 +141,7 @@ class TestMultimodalPipeline(unittest.TestCase):
                     "transcription": "m_t = beta1 * m_{t-1} + (1 - beta1) * g_t",
                     "summary": "Momentum moving average.",
                     "key_concept": "Adam Optimizer",
-                    "image_path": str(img_path),
+                    "image_path": str(wb_path),
                 }
             ]
 
@@ -127,8 +164,11 @@ class TestMultimodalPipeline(unittest.TestCase):
             guide_dir = export_to_metro_guide(bundle, tmp / "ml-2026")
             self.assertTrue((guide_dir / "guide.json").is_file())
             self.assertTrue((guide_dir / "content.html").is_file())
-            self.assertTrue((guide_dir / "assets" / "gui-001.png").is_file())
-            self.assertTrue((guide_dir / "assets" / "board-002.png").is_file())
+            self.assertTrue((guide_dir / "assets" / "gui-001.webp").is_file())
+            self.assertTrue((guide_dir / "assets" / "board-002.webp").is_file())
+            vis_txt = (guide_dir / "visuals.js").read_text(encoding="utf-8")
+            self.assertTrue("Kit.gui(" in vis_txt or "Kit.board(" in vis_txt)
+            self.assertNotIn("Exam Depth captures below", (guide_dir / "content.html").read_text(encoding="utf-8"))
 
     def test_colab_notebook_is_valid_nbformat_v4(self) -> None:
         nb_path = Path(__file__).resolve().parents[1] / "colab" / "process_course_folder.ipynb"
@@ -137,8 +177,10 @@ class TestMultimodalPipeline(unittest.TestCase):
         self.assertGreaterEqual(len(nb["cells"]), 6)
         joined_src = "\n".join("".join(c["source"]) for c in nb["cells"])
         self.assertIn("patch_threshold", joined_src)
+        self.assertIn("build_vlm_keyframe_prompt", joined_src)
         self.assertIn("parse_vlm_response", joined_src)
         self.assertIn("build_course_bundle", joined_src)
+        self.assertIn("audit_marks.py", joined_src)
 
 
 if __name__ == "__main__":

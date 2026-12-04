@@ -20,6 +20,8 @@ class TestColabRunner(unittest.TestCase):
         ast.parse(src)
         self.assertIn("1qpfoBVcYqWyrfX0HSCC27mf1gkK_Fkoh", src)
         self.assertIn("Qwen/Qwen2.5-VL-7B-Instruct", src)
+        self.assertIn("build_vlm_keyframe_prompt", src)
+        self.assertIn("marks_count", src)
         self.assertIn("COLAB_DONE", src)
 
     def test_check_colab_auth_fails_cleanly_when_unauthenticated(self) -> None:

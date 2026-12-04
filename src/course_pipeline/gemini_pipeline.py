@@ -15,7 +15,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response
+from course_pipeline.bundle_builder import build_course_bundle, build_vlm_keyframe_prompt, parse_vlm_response
 from course_pipeline.metro_export import export_to_metro_guide
 from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
 from course_pipeline.qa_index import build_course_index
@@ -141,23 +141,9 @@ def _analyze_keyframe_gemini(
     nearby_text: str,
     key: str,
     model: str = "gemini-2.5-flash",
-) -> dict[str, str]:
+) -> dict[str, Any]:
     has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
-    frame_note = (
-        "Image 1 is the previous screen state; Image 2 is the new state. "
-        "Compare them carefully to describe what changed, clicked, typed, or drawn. "
-        if has_prev
-        else ""
-    )
-    prompt = (
-        f"{frame_note}"
-        "Return valid JSON only with keys: kind, app_or_topic, summary, details, key_concept. "
-        "kind must be one of: GUI_DEMO, WHITEBOARD, SLIDE_ANNOTATED, SLIDE, OTHER. "
-        "- GUI_DEMO: software/IDE/terminal/circuit-simulator/web demo; list exact app name, menus/buttons clicked, parameters entered, and visible output in details. "
-        "- WHITEBOARD: board/tablet handwriting or drawing; transcribe all equations (LaTeX/ASCII), labels, and diagram structure in details. "
-        "- SLIDE_ANNOTATED: slide with live pen/cursor markings or highlights; transcribe the added markings and point emphasized. "
-        f"Spoken context (+/-20s): {nearby_text[:800]}"
-    )
+    prompt = build_vlm_keyframe_prompt(nearby_text, has_prev=has_prev, compact=False)
 
     parts: list[dict[str, Any]] = []
     if has_prev and kf.prev_image_path:
@@ -313,9 +299,15 @@ def run_course_gemini(
                 "source_video": rec["source_video"],
                 "timestamp_sec": rec["timestamp_sec"],
                 "app_name": rec.get("app_or_topic") or "Classroom App",
+                "action_title": rec.get("action_title") or "",
                 "instructions": rec.get("details") or rec.get("summary") or "",
                 "summary": rec.get("summary") or "",
                 "key_concept": rec.get("key_concept") or "",
+                "cmd": rec.get("cmd") or "",
+                "trap": rec.get("trap") or "",
+                "marks": rec.get("marks") or [],
+                "hotspot": rec.get("hotspot"),
+                "check": rec.get("check"),
                 "image_path": rec["image_path"],
             })
         elif kind in ("WHITEBOARD", "SLIDE_ANNOTATED"):
@@ -323,9 +315,14 @@ def run_course_gemini(
                 "source_video": rec["source_video"],
                 "timestamp_sec": rec["timestamp_sec"],
                 "topic": rec.get("app_or_topic") or ("Annotated Slide" if kind == "SLIDE_ANNOTATED" else "Whiteboard"),
+                "action_title": rec.get("action_title") or "",
                 "transcription": rec.get("details") or rec.get("summary") or "",
                 "summary": rec.get("summary") or "",
                 "key_concept": rec.get("key_concept") or "",
+                "trap": rec.get("trap") or "",
+                "marks": rec.get("marks") or [],
+                "hotspot": rec.get("hotspot"),
+                "check": rec.get("check"),
                 "image_path": rec["image_path"],
             })
 

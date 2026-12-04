@@ -4,7 +4,7 @@
 
 Automated batch ingestion of an entire Google Drive course folder (`.pptx` slides + 2+ hour Zoom `.mp4` lecture recordings) into:
 1. **Extracted Knowledge Bundle (`course_bundle.json`)**: slide text + speaker notes + rendered slide PNGs, verbatim timestamped speech (`faster-whisper`), deduplicated GUI/whiteboard/annotation keyframes (global + 6×8 local-patch frame diffing), and `Qwen2.5-VL` before/after visual transcriptions of GUI interactions and whiteboard drawings.
-2. **MetroStudyGuide v2 Folder**: directly exports multi-module timelines into `Projects/Apps/metrostudyguide/guides/<course-slug>/` (with real GUI/whiteboard `assets/` inlined) and builds a single offline HTML study guide via `tools/check.py` + `tools/build.py`.
+2. **MetroStudyGuide v2 Walkthrough Folder**: directly exports multi-module timelines into `Projects/Apps/metrostudyguide/guides/<course-slug>/` with **grounded `Kit.gui` / `Kit.board` `0..1000` overlays**, WebP screenshots (`<= 1280px`), copyable commands, and domain micro-checks, then builds a single offline HTML study guide via `tools/check.py`, `tools/audit_marks.py`, and `tools/build.py`.
 3. **Interactive SQLite FTS5 Q&A Index (`course_kb.sqlite`)**: query verbatim quotes, GUI button steps, whiteboard equations, or slide references locally without needing NotebookLM.
 
 ## Drive Sync Automation (`sem3/uas` layout)
@@ -36,6 +36,7 @@ PYTHONPATH=src python3 -m course_pipeline.drive_sync --manifest configs/sem3_uas
 3. Copy or sync the exported `guides/<course-slug>/` bundle into `Projects/Apps/metrostudyguide/guides/` and run:
    ```bash
    python3 ../Apps/metrostudyguide/tools/check.py ../Apps/metrostudyguide/guides/<course-slug>
+   python3 ../Apps/metrostudyguide/tools/audit_marks.py ../Apps/metrostudyguide/guides/<course-slug> --out /tmp/audit_marks
    python3 ../Apps/metrostudyguide/tools/build.py ../Apps/metrostudyguide/guides/<course-slug>
    ```
 4. Query verbatim quotes or GUI actions locally:

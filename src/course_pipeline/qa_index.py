@@ -55,22 +55,30 @@ def build_course_index(bundle: dict[str, Any], db_path: str | Path) -> Path:
             ))
 
         for gui in bundle.get("gui_steps", []):
+            parts = [str(gui.get("instructions", ""))]
+            if gui.get("cmd"):
+                parts.append(f"Command: {gui['cmd']}")
+            if gui.get("trap"):
+                parts.append(f"Trap: {gui['trap']}")
             rows.append((
                 "gui_step",
                 str(gui.get("source_video", "")),
                 str(gui.get("timestamp_sec", 0)),
                 str(gui.get("app_name", "GUI")),
-                str(gui.get("instructions", "")),
+                "\n".join(p for p in parts if p),
                 str(gui.get("image_path") or ""),
             ))
 
         for wb in bundle.get("whiteboards", []):
+            parts = [str(wb.get("transcription", ""))]
+            if wb.get("trap"):
+                parts.append(f"Trap: {wb['trap']}")
             rows.append((
                 "whiteboard",
                 str(wb.get("source_video", "")),
                 str(wb.get("timestamp_sec", 0)),
                 str(wb.get("topic", "Whiteboard")),
-                str(wb.get("transcription", "")),
+                "\n".join(p for p in parts if p),
                 str(wb.get("image_path") or ""),
             ))
 

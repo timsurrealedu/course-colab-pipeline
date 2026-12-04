@@ -85,6 +85,7 @@ needed_pkgs = [
     ("faster_whisper", "faster-whisper"),
     ("pptx", "python-pptx"),
     ("cv2", "opencv-python-headless"),
+    ("PIL", "pillow"),
     ("bitsandbytes", "bitsandbytes"),
     ("qwen_vl_utils", "qwen-vl-utils"),
     ("gdown", "gdown"),
@@ -110,7 +111,7 @@ import torch
 from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
 from qwen_vl_utils import process_vision_info
 
-from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response
+from course_pipeline.bundle_builder import build_course_bundle, build_vlm_keyframe_prompt, parse_vlm_response
 from course_pipeline.drive_sync import download_drive_folder_tree, sync_public_folder
 from course_pipeline.metro_export import export_to_metro_guide
 from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
@@ -236,33 +237,53 @@ if keyframes:
     else:
         vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
     processor = AutoProcessor.from_pretrained(model_id, min_pixels=128 * 28 * 28, max_pixels=512 * 28 * 28)
+    compact_vlm = vram_gb < 20
+    max_new_toks = 380 if compact_vlm else 520
     for idx, kf in enumerate(keyframes, start=1):
         nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
         has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
-        frame_note = "Image 1 is the previous screen state; Image 2 is the new state. Compare them carefully. " if has_prev else ""
-        prompt = (
-            f"{{frame_note}}Respond with exactly these 5 labeled lines (no markdown fences):\\n"
-            "kind: GUI_DEMO | WHITEBOARD | SLIDE_ANNOTATED | SLIDE | OTHER\\n"
-            "app_or_topic: <app name or whiteboard topic>\\n"
-            "summary: <one-sentence summary>\\n"
-            "details: <menus/buttons clicked, commands typed, or equations/diagrams observed>\\n"
-            "key_concept: <short concept name>\\n"
-            f"Spoken context (+/-20s): {{nearby[:800]}}"
-        )
+        prompt = build_vlm_keyframe_prompt(nearby, has_prev=has_prev, compact=compact_vlm)
         content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
         messages = [{{"role": "user", "content": content}}]
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         img_in, vid_in = process_vision_info(messages)
         inputs = processor(text=[text], images=img_in, videos=vid_in, padding=True, return_tensors="pt").to("cuda")
         with torch.inference_mode():
-            out_ids = vlm.generate(**inputs, max_new_tokens=280)
+            out_ids = vlm.generate(**inputs, max_new_tokens=max_new_toks)
         answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
         del inputs, out_ids
         parsed = parse_vlm_response(answer)
         if parsed["kind"] == "GUI_DEMO":
-            gui_steps.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "app_name": parsed["app_or_topic"] or "App", "instructions": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+            gui_steps.append({{
+                "source_video": kf.source_video,
+                "timestamp_sec": kf.timestamp_sec,
+                "app_name": parsed["app_or_topic"] or "App",
+                "action_title": parsed.get("action_title") or "",
+                "instructions": parsed["details"] or parsed["summary"],
+                "summary": parsed["summary"],
+                "key_concept": parsed["key_concept"],
+                "cmd": parsed.get("cmd") or "",
+                "trap": parsed.get("trap") or "",
+                "marks": parsed.get("marks") or [],
+                "hotspot": parsed.get("hotspot"),
+                "check": parsed.get("check"),
+                "image_path": kf.image_path,
+            }})
         elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
-            whiteboards.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "topic": parsed["app_or_topic"] or "Whiteboard", "transcription": parsed["details"] or parsed["summary"], "summary": parsed["summary"], "key_concept": parsed["key_concept"], "image_path": kf.image_path}})
+            whiteboards.append({{
+                "source_video": kf.source_video,
+                "timestamp_sec": kf.timestamp_sec,
+                "topic": parsed["app_or_topic"] or "Whiteboard",
+                "action_title": parsed.get("action_title") or "",
+                "transcription": parsed["details"] or parsed["summary"],
+                "summary": parsed["summary"],
+                "key_concept": parsed["key_concept"],
+                "trap": parsed.get("trap") or "",
+                "marks": parsed.get("marks") or [],
+                "hotspot": parsed.get("hotspot"),
+                "check": parsed.get("check"),
+                "image_path": kf.image_path,
+            }})
         if idx % 10 == 0 or idx == len(keyframes):
             print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)
 
@@ -287,7 +308,8 @@ if token_path and (CFG["drive_output_folder_id"] or CFG["drive_folder_id"]):
     upload_dir(out_dir, target_out_id)
     print("Uploaded outputs to Drive folder ID:", target_out_id, flush=True)
 
-print("COLAB_DONE", json.dumps({{"slides": len(slides_data), "segments": len(transcript_segments), "keyframes": len(keyframes), "gui_steps": len(gui_steps), "whiteboards": len(whiteboards), "metro_dir": str(metro_dir)}}))
+marks_count = sum(len(x.get("marks") or []) for x in (*gui_steps, *whiteboards))
+print("COLAB_DONE", json.dumps({{"slides": len(slides_data), "segments": len(transcript_segments), "keyframes": len(keyframes), "gui_steps": len(gui_steps), "whiteboards": len(whiteboards), "marks_count": marks_count, "metro_dir": str(metro_dir)}}))
 '''
 
 
