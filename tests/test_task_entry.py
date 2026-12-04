@@ -109,6 +109,16 @@ class TestTaskEntry(unittest.TestCase):
     def test_colab_link_subcommand(self) -> None:
         rc = task_main(["colab-link", "--course-dir", "MyDrive/Courses/AI", "--title", "AI", "--slug", "ai-uas"])
         self.assertEqual(rc, 0)
+        rc2 = task_main([
+            "colab-link",
+            "--course", "comphys",
+            "--stream", "labvids",
+            "--source-link", "https://drive.google.com/drive/folders/1qpfoBVcYqWyrfX0HSCC27mf1gkK_Fkoh",
+            "--title", "Computational Physics Lab",
+            "--slug", "comphys-lab",
+            "--scan-stream-only",
+        ])
+        self.assertEqual(rc2, 0)
 
 
 if __name__ == "__main__":

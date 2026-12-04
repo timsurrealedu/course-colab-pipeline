@@ -51,13 +51,16 @@ Choose the fastest mode for the user's files:
      ```
    - Deliver via `google:show_file`.
 
-3. **Mode 3 — Huge 2+ Hour Multi-GB `.mp4` Course Folder (Colab GPU)**:
-   - Gemini App Tasks Mobile containers have no GPU or local Colab OAuth keyring. When `recommended_mode == "colab"` (or videos exceed 150 MB with no `_metro_export`), run:
+3. **Mode 3 — Huge 2+ Hour Multi-GB `.mp4` Course Folder or Pulling a Shared Link into Drive (Colab GPU)**:
+   - Gemini App Tasks Mobile containers have no GPU or local Colab OAuth keyring. When `recommended_mode == "colab"`, or when the user gives a Google Drive link to pull into `MyDrive/UNI/BINUS/SEM3/UAS/<course>/<stream>`, run:
      ```bash
      python3 -m course_pipeline.task_entry colab-link \
-       --course-dir "MyDrive/Courses/<Course>" --title "<TITLE>" --slug "<SLUG>"
+       --course "<comphys|comptech|netpentest|ai|ada|agama>" \
+       --stream "<classvids|labvids|root>" \
+       --source-link "<OPTIONAL_DRIVE_URL>" \
+       --title "<TITLE>" --slug "<SLUG>"
      ```
-   - Give the user the 1-tap Colab URL + 3-line config cell. Once Colab saves `_metro_export/` to Drive, finish/deliver in Mode 1.
+   - Give the user the 1-tap Colab URL + Cell 2 form values (`DRIVE_BASE`, `COURSE`, `STREAM_KIND`, `SOURCE_LINK`, `COURSE_TITLE`, `COURSE_SLUG`, `SCAN_STREAM_ONLY`). Running Colab once pulls the link straight into their structured Drive folder, extracts everything, and saves `_metro_export/<SLUG>.html`; Mode 1 can then polish/deliver it on mobile.
 
 ## Local CLI / Headless GPU Runner
 

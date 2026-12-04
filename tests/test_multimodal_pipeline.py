@@ -181,6 +181,10 @@ class TestMultimodalPipeline(unittest.TestCase):
         self.assertIn("parse_vlm_response", joined_src)
         self.assertIn("build_course_bundle", joined_src)
         self.assertIn("audit_marks.py", joined_src)
+        self.assertIn("STREAM_KIND", joined_src)
+        self.assertIn("SOURCE_LINK", joined_src)
+        self.assertIn("sync_public_folder", joined_src)
+        self.assertIn("gdown", joined_src)
 
 
 if __name__ == "__main__":

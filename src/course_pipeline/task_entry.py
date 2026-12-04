@@ -214,13 +214,30 @@ def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_colab_link(args: argparse.Namespace) -> dict[str, Any]:
-    snippet = (
-        f"COURSE_DIR = Path('/content/drive/{args.course_dir.lstrip('/')}')\n"
-        f"COURSE_TITLE = {args.title!r}\n"
-        f"COURSE_SLUG = {args.slug!r}"
-    )
+    drive_base = args.drive_base.strip().rstrip("/")
+    if not drive_base.startswith("/content/drive"):
+        drive_base = f"/content/drive/{drive_base.lstrip('/')}"
+    course = args.course
+    if not course and args.course_dir:
+        parts = [p for p in Path(args.course_dir).parts if p not in ("/", "content", "drive")]
+        course = parts[-1] if parts else "course"
+        if len(parts) > 1:
+            drive_base = "/content/drive/" + "/".join(parts[:-1])
+    course = course or "comphys"
+
+    form_values = {
+        "DRIVE_BASE": drive_base,
+        "COURSE": course,
+        "STREAM_KIND": args.stream,
+        "SOURCE_LINK": args.source_link or "",
+        "COURSE_TITLE": args.title,
+        "COURSE_SLUG": args.slug,
+        "SCAN_STREAM_ONLY": bool(args.scan_stream_only),
+    }
+    snippet = "\n".join(f"{k} = {v!r}" for k, v in form_values.items())
     return {
         "colab_url": COLAB_NOTEBOOK_URL,
+        "form_values": form_values,
         "config_snippet": snippet,
     }
 
@@ -246,8 +263,13 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--metro-dir", help="Path to metro-study-guide repo for check/audit/build")
     p_bld.add_argument("--html-out", help="Output path for compiled standalone HTML")
 
-    p_col = sub.add_parser("colab-link", help="Print 1-tap Colab URL and Drive config snippet")
-    p_col.add_argument("--course-dir", required=True, help="Drive path relative to /content/drive, e.g. MyDrive/Courses/ML")
+    p_col = sub.add_parser("colab-link", help="Print 1-tap Colab URL and Cell 2 Drive form values")
+    p_col.add_argument("--course", help="Course slug/name (e.g. comphys, ai, comptech, netpentest, ada)")
+    p_col.add_argument("--stream", choices=["classvids", "labvids", "root"], default="classvids")
+    p_col.add_argument("--source-link", default="", help="Optional Google Drive folder URL to pull into <course>/<stream>")
+    p_col.add_argument("--drive-base", default="MyDrive/UNI/BINUS/SEM3/UAS")
+    p_col.add_argument("--scan-stream-only", action="store_true")
+    p_col.add_argument("--course-dir", help="Legacy Drive path relative to /content/drive")
     p_col.add_argument("--title", required=True)
     p_col.add_argument("--slug", required=True)
 
