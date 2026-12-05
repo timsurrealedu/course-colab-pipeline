@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from course_pipeline.bundle_builder import _format_ts, _sanitize_cmd, normalize_check, normalize_hotspot, normalize_marks
+from course_pipeline.ocr_grounding import frame_matches_ocr, verify_and_snap_marks
 
 LINE_PALETTE = ["#1b79cd", "#cf450e", "#29823b", "#7048e8", "#a61e4d", "#b35c00"]
 
@@ -427,6 +428,8 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
             for ev_mode, ev in [("gui", g) for g in gui_steps] + [("board", w) for w in whiteboards]:
                 ev_copy = dict(ev)
                 app_lbl = str(ev_copy.get("app_name") or ev_copy.get("topic") or ("GUI" if ev_mode == "gui" else "Whiteboard")).strip()
+                if not frame_matches_ocr(ev_copy, ev_copy.get("image_path")):
+                    continue
                 ev_kind = str(ev_copy.get("kind") or "")
                 ev_copy["marks"] = _filter_grounded_marks(
                     normalize_marks(ev_copy.get("marks"), frame_kind=ev_kind, app_name=app_lbl),
@@ -435,6 +438,9 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                 visual_events.append((ev_mode, ev_copy))
             visual_events.sort(key=lambda item: float(item[1].get("timestamp_sec", 0.0)))
             curated_events = _curate_visual_events(visual_events, max_steps=14)
+            for _m, ev in curated_events:
+                if ev.get("marks"):
+                    ev["marks"] = verify_and_snap_marks(ev["marks"], ev.get("image_path"))
 
             frames_map: dict[str, dict[str, Any]] = {}
             frame_id_by_img: dict[str, str] = {}
@@ -457,7 +463,7 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
 
                 ev_kind = str(ev.get("kind") or "")
                 marks = ev.get("marks") or []
-                cmd_val = _sanitize_cmd(str(ev.get("cmd") or ""), ev_kind)
+                cmd_val = _sanitize_cmd(str(ev.get("cmd") or ""), ev_kind, app_lbl)
                 step_title, desc_txt = _step_title_and_desc(ev, app_lbl, marks, cmd_val)
                 step_obj: dict[str, Any] = {
                     "frame": fid,
@@ -541,7 +547,7 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
             for gui in [ev for _, ev in curated_events if _ == "gui"]:
                 exported = _export_frame_asset(gui.get("image_path"), assets_dir, "gui", asset_counter, asset_cache)
                 img_tag = f'<p><img src="{esc(exported[0])}" alt="GUI at {gui.get("timestamp_sec", 0)}s" style="max-width:100%"></p>' if exported else ""
-                cmd_clean = _sanitize_cmd(str(gui.get("cmd") or ""), str(gui.get("kind") or ""))
+                cmd_clean = _sanitize_cmd(str(gui.get("cmd") or ""), str(gui.get("kind") or ""), str(gui.get("app_name") or ""))
                 cmd_html = f"<p><code>{esc(cmd_clean)}</code></p>" if cmd_clean else ""
                 src_vid = str(gui.get("source_video") or "").strip()
                 src_part = f" · {esc(src_vid)}" if src_vid else ""

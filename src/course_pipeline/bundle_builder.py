@@ -297,12 +297,38 @@ def find_chapter_context(
     }
 
 
-def _sanitize_cmd(raw_cmd: str, kind: str = "") -> str:
-    """Keep runnable commands concise and reject package-list dumps or slide bullets."""
+CLI_CMD_PREFIXES = (
+    "conda ",
+    "python ",
+    "python3 ",
+    "pip ",
+    "git ",
+    "cd ",
+    "ls ",
+    "dir ",
+    "mkdir ",
+    "pytest ",
+    "npm ",
+    "uv ",
+    "sqlite3 ",
+    "ffmpeg ",
+    "curl ",
+    "ssh ",
+    "activate ",
+)
+
+
+def _sanitize_cmd(raw_cmd: str, kind: str = "", app_name: str = "") -> str:
+    """Keep runnable terminal commands concise and reject form values, cells, or file dumps."""
     txt = str(raw_cmd or "").strip()
     if not txt:
         return ""
     fk = kind.upper().strip()
+    is_term = fk == "TERMINAL" or any(tok in app_name.lower() for tok in TERMINAL_APP_TOKENS)
+    is_cli = txt.lstrip().lower().startswith(CLI_CMD_PREFIXES) or bool(re.search(r"\s--?[a-zA-Z]", txt))
+    is_legacy_cmd = fk == "GUI_DEMO" and "\n" not in txt and len(txt) <= 80
+    if not (is_term or is_cli or is_legacy_cmd):
+        return ""
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
     if not lines:
         return ""
@@ -313,7 +339,7 @@ def _sanitize_cmd(raw_cmd: str, kind: str = "") -> str:
     if fk in ("SLIDE", "SLIDE_ANNOTATED", "OTHER") or any(re.match(r"^[a-d]\.\s+", ln, re.IGNORECASE) for ln in lines):
         return ""
 
-    if fk == "TERMINAL":
+    if is_term:
         cleaned: list[str] = []
         for ln in lines:
             stripped = re.sub(r"^(?:\([^)]+\)\s*)?(?:[A-Za-z]:\\[^>]*|[^$>]+)>\s*", "", ln).strip()
@@ -498,8 +524,8 @@ def parse_vlm_response(raw_text: str, *, box_order: str = "yxyx") -> dict[str, A
                 or observed
                 or summary
             ).strip()
-            cmd = _sanitize_cmd(str(data.get("cmd") or ocr_cmd).strip(), kind)
             app_lbl = str(data.get("app_or_topic") or data.get("topic") or data.get("app_name") or "").strip()
+            cmd = _sanitize_cmd(str(data.get("cmd") or ocr_cmd).strip(), kind, app_lbl)
             return {
                 "kind": kind,
                 "app_or_topic": app_lbl,

@@ -27,6 +27,7 @@ from course_pipeline.metro_export import (
     _filter_grounded_marks,
     export_to_metro_guide,
 )
+from course_pipeline.ocr_grounding import frame_matches_ocr, verify_and_snap_marks
 from course_pipeline.video_frames import _compute_visual_diff
 from course_pipeline.synthesizer import build_course_context, synthesize_bundle
 from course_pipeline.task_entry import main as task_main
@@ -501,6 +502,47 @@ class TestVideoUnderstanding(unittest.TestCase):
             self.assertLessEqual(len(st0["t"]), 52)
             self.assertFalse(st0["d"].startswith(st0["t"].rstrip("…")))
             self.assertTrue(st0["d"].startswith("Lecturer "))
+
+    def test_sanitize_cmd_and_ocr_snapping_and_frame_consistency(self) -> None:
+        # 1. Non-terminal values rejected; real terminal cmds kept
+        self.assertEqual(_sanitize_cmd("wire", "GUI_ACTION", "Excel"), "")
+        self.assertEqual(_sanitize_cmd("1.0", "GUI_ACTION", "Python Power Electronics"), "")
+        self.assertEqual(_sanitize_cmd("Save parameters", "GUI_ACTION", "Python Power Electronics"), "")
+        self.assertEqual(_sanitize_cmd("Positive polarity: 4K", "GUI_ACTION", "Python Power Electronics"), "")
+        self.assertEqual(_sanitize_cmd("python manage.py runserver", "GUI_ACTION", "Python Power Electronics"), "python manage.py runserver")
+
+        # 2. OCR mark-snapping on all 3 misaligned cases + dropping hallucinated marks
+        ocr = [
+            {"text": "Edit circuit parameters", "x": 160.0, "y": 500.0, "w": 140.0, "h": 40.0, "cx": 230.0, "cy": 520.0},
+            {"text": "Edit control", "x": 210.0, "y": 660.0, "w": 90.0, "h": 40.0, "cx": 255.0, "cy": 680.0},
+            {"text": "Save parameters", "x": 200.0, "y": 465.0, "w": 110.0, "h": 40.0, "cx": 255.0, "cy": 485.0},
+            {"text": "Component name: load", "x": 260.0, "y": 350.0, "w": 160.0, "h": 30.0, "cx": 340.0, "cy": 365.0},
+            {"text": "Resistor value:", "x": 160.0, "y": 610.0, "w": 85.0, "h": 26.0, "cx": 202.5, "cy": 623.0},
+            {"text": "0.01", "x": 270.0, "y": 608.0, "w": 90.0, "h": 32.0, "cx": 315.0, "cy": 624.0},
+            {"text": "Existing parameters", "x": 420.0, "y": 610.0, "w": 140.0, "h": 30.0, "cx": 490.0, "cy": 625.0},
+        ]
+        snapped = verify_and_snap_marks([
+            {"kind": "click", "label": "Edit circuit parameters button", "x": 232.0, "y": 677.0},
+            {"kind": "click", "label": "Save parameters button", "x": 419.0, "y": 365.0},
+            {"kind": "click", "label": "Resistor value input field", "x": 440.0, "y": 625.0},
+            {"kind": "click", "label": "Nonexistent Banana Button", "x": 490.0, "y": 625.0},
+        ], None, ocr_lines=ocr)
+        self.assertEqual(len(snapped), 3)
+        self.assertEqual((snapped[0]["x"], snapped[0]["y"]), (230.0, 520.0))  # snapped to Edit circuit parameters
+        self.assertEqual((snapped[1]["x"], snapped[1]["y"]), (255.0, 485.0))  # snapped to Save parameters
+        self.assertEqual((snapped[2]["x"], snapped[2]["y"]), (315.0, 624.0))  # snapped to 0.01 input field
+
+        # 3. frame_matches_ocr rejects PowerPoint slide mislabeled as Anaconda Prompt
+        with tempfile.TemporaryDirectory() as tmpdir:
+            slide_img = Path(tmpdir) / "ppt.png"
+            cv2.imwrite(str(slide_img), np.full((180, 320, 3), 245, dtype=np.uint8))
+            ppt_ocr = [
+                {"text": "AutoSave", "x": 10, "y": 10, "w": 50, "h": 20, "cx": 35, "cy": 20},
+                {"text": "Present in Teams", "x": 800, "y": 50, "w": 80, "h": 20, "cx": 840, "cy": 60},
+                {"text": "Slide 3 of 11", "x": 20, "y": 950, "w": 70, "h": 20, "cx": 55, "cy": 960},
+            ]
+            self.assertFalse(frame_matches_ocr({"kind": "TERMINAL", "app_name": "Anaconda Prompt"}, str(slide_img), ocr_lines=ppt_ocr))
+            self.assertTrue(frame_matches_ocr({"kind": "SLIDE", "app_name": "PowerPoint"}, str(slide_img), ocr_lines=ppt_ocr))
 
 
 if __name__ == "__main__":

@@ -94,6 +94,7 @@ needed_pkgs = [
     ("bitsandbytes", "bitsandbytes"),
     ("qwen_vl_utils", "qwen-vl-utils"),
     ("gdown", "gdown"),
+    ("rapidocr_onnxruntime", "rapidocr-onnxruntime"),
     ("googleapiclient", "google-api-python-client"),
     ("google_auth_oauthlib", "google-auth-oauthlib"),
 ]
@@ -260,7 +261,8 @@ if keyframes:
         vlm = AutoModelForImageTextToText.from_pretrained(model_id, quantization_config=bnb_cfg, device_map="auto")
     else:
         vlm = AutoModelForImageTextToText.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
-    processor = AutoProcessor.from_pretrained(model_id, min_pixels=128 * 28 * 28, max_pixels=512 * 28 * 28)
+    compact_vlm = vram_gb < 20
+    processor = AutoProcessor.from_pretrained(model_id, min_pixels=128 * 28 * 28, max_pixels=(512 if compact_vlm else 1024) * 28 * 28)
     def local_qwen_runner(prompt_txt, max_toks=2048):
         msgs = [{{"role": "user", "content": [{{"type": "text", "text": prompt_txt}}]}}]
         txt = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
