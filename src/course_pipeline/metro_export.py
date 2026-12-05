@@ -25,6 +25,31 @@ def _short_sentence(text: str, max_words: int = 28) -> str:
     return " ".join(words[:max_words]) + "..."
 
 
+def _strip_video_ext(name: str) -> str:
+    return re.sub(r"\.(mp4|mkv|mov|webm|avi|m4v)$", "", name.strip(), flags=re.IGNORECASE)
+
+
+def _station_session_info(stn: dict[str, Any]) -> tuple[str, str]:
+    """Return (session_label, source_videos_csv) for a station from explicit fields or its video events."""
+    explicit_video = str(stn.get("source_video") or "").strip()
+    explicit_label = str(stn.get("session_label") or "").strip()
+    if explicit_label or explicit_video:
+        label = explicit_label or _strip_video_ext(explicit_video)
+        raw = explicit_video or explicit_label
+        return label, raw
+
+    seen: dict[str, None] = {}
+    for ev in (*stn.get("gui_steps", []), *stn.get("whiteboards", []), *stn.get("verbatim", [])):
+        sv = str(ev.get("source_video") or "").strip()
+        if sv:
+            seen.setdefault(sv, None)
+    if not seen:
+        return "", ""
+    videos = list(seen.keys())
+    labels = [_strip_video_ext(v) for v in videos]
+    return ", ".join(labels), ", ".join(videos)
+
+
 def _export_frame_asset(
     src_path: str | None,
     assets_dir: Path,
@@ -219,6 +244,8 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
             whiteboards = stn.get("whiteboards", [])
             slides = stn.get("slides", [])
             verbatim = stn.get("verbatim", [])
+            session_label, session_videos = _station_session_info(stn)
+            tag_label = session_label or line_name
             siblings = [d for d in all_descs if d != str(stn.get("term_desc") or "")]
             check = _domain_check(stn, siblings)
 
@@ -253,11 +280,20 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                 step_title = str(
                     ev.get("action_title")
                     or ev.get("summary")
+                    or ev.get("observed_change")
                     or ev.get("topic")
                     or ev.get("app_name")
                     or f"Step {len(walk_steps) + 1}"
                 ).strip()[:72]
-                raw_desc = str(ev.get("instructions") or ev.get("transcription") or ev.get("summary") or "").strip()
+                raw_desc = str(
+                    ev.get("instructions")
+                    or ev.get("transcription")
+                    or ev.get("observed_change")
+                    or ev.get("summary")
+                    or ""
+                ).strip()
+                if ev.get("is_presenter_local") and "local" not in raw_desc.lower() and "presenter" not in raw_desc.lower():
+                    raw_desc = f"{raw_desc} (presenter's local environment)".strip()
                 step_obj: dict[str, Any] = {
                     "frame": fid,
                     "t": step_title,
@@ -292,7 +328,8 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                     "steps": walk_steps,
                 }
                 visuals_js_parts.append(f"{kit_fn}({json.dumps(viz_id)}, {json.dumps(viz_spec, ensure_ascii=False)});")
-                lead_prompt = f"Step through the {'annotated screen captures' if kit_fn == 'Kit.gui' else 'whiteboard drawings'} for {st_title}."
+                from_note = f" (from {session_label})" if session_label else ""
+                lead_prompt = f"Step through the {'annotated screen captures' if kit_fn == 'Kit.gui' else 'whiteboard drawings'} for {st_title}{from_note}."
             else:
                 slide_nodes = [
                     {
@@ -341,39 +378,65 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                 exported = _export_frame_asset(gui.get("image_path"), assets_dir, "gui", asset_counter, asset_cache)
                 img_tag = f'<p><img src="{esc(exported[0])}" alt="GUI at {gui.get("timestamp_sec", 0)}s" style="max-width:100%"></p>' if exported else ""
                 cmd_html = f"<p><code>{esc(str(gui['cmd']))}</code></p>" if str(gui.get("cmd") or "").strip() else ""
+                src_vid = str(gui.get("source_video") or "").strip()
+                src_part = f" · {esc(src_vid)}" if src_vid else ""
                 depth_blocks.append(
-                    f"<h4>GUI Walkthrough ({esc(str(gui.get('app_name', 'App')))} @ {gui.get('timestamp_sec', 0)}s)</h4>"
+                    f"<h4>GUI Walkthrough ({esc(str(gui.get('app_name', 'App')))}{src_part} @ {gui.get('timestamp_sec', 0)}s)</h4>"
                     f"<p>{esc(gui.get('instructions', ''))}</p>{cmd_html}{img_tag}"
                 )
 
             for wb in whiteboards:
                 exported = _export_frame_asset(wb.get("image_path"), assets_dir, "board", asset_counter, asset_cache)
                 img_tag = f'<p><img src="{esc(exported[0])}" alt="Whiteboard at {wb.get("timestamp_sec", 0)}s" style="max-width:100%"></p>' if exported else ""
+                src_vid = str(wb.get("source_video") or "").strip()
+                src_part = f" · {esc(src_vid)}" if src_vid else ""
                 depth_blocks.append(
-                    f"<h4>Whiteboard ({esc(str(wb.get('topic', 'Drawing')))} @ {wb.get('timestamp_sec', 0)}s)</h4>"
+                    f"<h4>Whiteboard ({esc(str(wb.get('topic', 'Drawing')))}{src_part} @ {wb.get('timestamp_sec', 0)}s)</h4>"
                     f"<p>{esc(wb.get('transcription', ''))}</p>{img_tag}"
                 )
 
             if verbatim:
                 quotes = "".join(
-                    f"<li><strong>[{seg.get('start_sec', 0)}s]</strong> {esc(seg.get('text', ''))}</li>"
+                    f"<li><strong>[{esc(str(seg.get('source_video', '')))} @ {seg.get('start_sec', 0)}s]</strong> {esc(seg.get('text', ''))}</li>"
+                    if seg.get("source_video")
+                    else f"<li><strong>[{seg.get('start_sec', 0)}s]</strong> {esc(seg.get('text', ''))}</li>"
                     for seg in verbatim
                 )
                 depth_blocks.append(f"<h4>Verbatim Lecturer Transcript</h4><ul>{quotes}</ul>")
 
             depth_html = "\n".join(depth_blocks) if depth_blocks else "<p>No extra captures recorded for this station.</p>"
 
+            callout_blocks: list[str] = []
+            for c_item in stn.get("callouts") or []:
+                if not isinstance(c_item, dict):
+                    continue
+                c_txt = str(c_item.get("text") or "").strip()
+                if not c_txt:
+                    continue
+                c_kind = str(c_item.get("kind") or "read_only").strip().lower()
+                if c_kind == "read_only":
+                    callout_blocks.append(f'<div class="callout eg"><b>Read-only input</b><div>{esc(c_txt)}</div></div>')
+                else:
+                    callout_blocks.append(f'<div class="callout trap"><b>Env note</b><div>{esc(c_txt)}</div></div>')
+
             raw_traps = [str(t).strip() for t in (stn.get("traps") or []) if str(t).strip()]
             if not raw_traps:
                 raw_traps = [f"Double-check {term} parameters and outputs before moving to the next stage."]
             traps_html = "\n    ".join(
-                f'<div class="callout trap"><b>Watch out</b><div>{esc(t)}</div></div>'
-                for t in raw_traps[:3]
+                [
+                    *callout_blocks,
+                    *(f'<div class="callout trap"><b>Watch out</b><div>{esc(t)}</div></div>' for t in raw_traps[:3]),
+                ]
             )
 
+            session_html = (
+                f'\n  <p class="session-src"><b>Session video:</b> <code>{esc(session_videos)}</code></p>'
+                if session_videos
+                else ""
+            )
             chapters_html.append(
-                f"""<article class="chapter" id="{cid}" data-n="{l_idx}.{s_idx}" data-short="{esc(short)}" data-title="{esc(st_title)}" data-tag="{esc(line_name)}">
-  <p class="bigidea">{esc(bigidea)}</p>
+                f"""<article class="chapter" id="{cid}" data-n="{l_idx}.{s_idx}" data-short="{esc(short)}" data-title="{esc(st_title)}" data-tag="{esc(tag_label)}">
+  <p class="bigidea">{esc(bigidea)}</p>{session_html}
   <div class="beat"><h3 data-eb="See it first">Visual walkthrough</h3>
     <p class="lead">{esc(lead_prompt)}</p>
     <div class="viz" id="{viz_id}"></div>
@@ -407,10 +470,11 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
 </article>"""
             )
 
-            cheat_bullets.append(f"<li><b>{esc(st_title)}</b>: {esc(term_desc)}</li>")
+            cheat_src = f" <em>({esc(session_label)})</em>" if session_label else ""
+            cheat_bullets.append(f"<li><b>{esc(st_title)}</b>{cheat_src}: {esc(term_desc)}</li>")
             flash_items.append({
                 "k": f"{l_idx}.{s_idx}",
-                "f": f"What is {term} and why does it matter in {st_title}?",
+                "f": f"[{session_label}] What is {term} and why does it matter in {st_title}?" if session_label else f"What is {term} and why does it matter in {st_title}?",
                 "b": f"<b>{esc(term)}</b>: {esc(term_desc)}",
             })
             distractors = [_short_sentence(d, 20) for d in siblings if d and d != term_desc][:3]
@@ -425,7 +489,7 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
             quiz_items.append({
                 "see": cid,
                 "exam": True,
-                "src": line_name,
+                "src": tag_label,
                 "q": f"In {st_title}, what does {term} do?",
                 "o": [
                     [term_desc, True, f"Matches {term} as demonstrated in {st_title}."],
@@ -442,12 +506,44 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
 </section>"""
         )
 
+    ref = bundle.get("course_reference") if isinstance(bundle.get("course_reference"), dict) else {}
+    ref_items: list[str] = []
+    role_labels = {
+        "read_only_provided": "Read-only input",
+        "student_edit": "Student edit",
+        "student_create": "Student create",
+        "reference": "Reference",
+    }
+    for f_item in ref.get("files_and_syntax") or []:
+        if not isinstance(f_item, dict) or not f_item.get("name"):
+            continue
+        r_lbl = role_labels.get(str(f_item.get("role") or "reference"), "Reference")
+        syn = f" · <code>{esc(str(f_item['syntax_rule']))}</code>" if f_item.get("syntax_rule") else ""
+        note = f" — {esc(str(f_item['note']))}" if f_item.get("note") else ""
+        ref_items.append(f"<li><b>{esc(r_lbl)}:</b> <code>{esc(str(f_item['name']))}</code>{syn}{note}</li>")
+    for e_item in ref.get("environments") or []:
+        if not isinstance(e_item, dict) or not e_item.get("canonical_cmd"):
+            continue
+        vars_txt = ", ".join(
+            f"<code>{esc(str(v.get('cmd', '')))}</code> ({esc(', '.join(v.get('sessions') or []))})"
+            for v in (e_item.get("variants") or [])
+            if isinstance(v, dict) and v.get("cmd")
+        )
+        var_part = f" · earlier/local: {vars_txt}" if vars_txt else ""
+        note = f" — {esc(str(e_item['note']))}" if e_item.get("note") else ""
+        ref_items.append(f"<li><b>Student env:</b> <code>{esc(str(e_item['canonical_cmd']))}</code>{var_part}{note}</li>")
+    ref_html = (
+        f'<div class="sec"><h3 data-eb="Reference">Files, syntax &amp; environments</h3><ul>{"".join(ref_items)}</ul></div>'
+        if ref_items
+        else ""
+    )
+
     lines_cfg["R"] = {"name": "Review", "color": "#0b7285"}
     review_html = f"""<section class="part" data-part="R" data-title="Review" data-kicker="Review" data-eyebrow="Review · Exam prep"
   data-lede="Cheat sheet, flashcards, weak-spot queue and practice exam.">
 <article class="chapter" id="r-cheat" data-n="R1" data-short="Cheat sheet" data-title="Cheat sheet" data-count="no">
   <p class="bigidea">Key concepts extracted from all slides and recordings.</p>
-  <div class="sec"><h3 data-eb="Summary">Course overview</h3><ul>{"".join(cheat_bullets)}</ul></div>
+  {ref_html}<div class="sec"><h3 data-eb="Summary">Course overview</h3><ul>{"".join(cheat_bullets)}</ul></div>
 </article>
 <article class="chapter" id="r-cards" data-n="R2" data-short="Flashcards" data-title="Flashcards" data-count="no">
   <p class="bigidea">Tap the card to flip it. Mark Still shaky or Got it to tune your review.</p>

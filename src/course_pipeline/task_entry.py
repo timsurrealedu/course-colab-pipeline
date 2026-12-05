@@ -10,10 +10,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response
+from course_pipeline.bundle_builder import build_course_bundle, parse_vlm_response, vlm_records_to_events
 from course_pipeline.metro_export import export_to_metro_guide
 from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
 from course_pipeline.qa_index import build_course_index
+from course_pipeline.synthesizer import build_course_context, synthesize_bundle
 from course_pipeline.video_frames import Keyframe, extract_unique_keyframes
 
 COLAB_NOTEBOOK_URL = (
@@ -118,9 +119,25 @@ def _load_annotations(ann_path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _load_cache_inputs(cache_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict[str, Any] | None]:
+    slides_file = cache_dir / "slides.json"
+    slides = json.loads(slides_file.read_text(encoding="utf-8")) if slides_file.is_file() else []
+    transcripts: list[dict[str, Any]] = []
+    for t_file in sorted(cache_dir.glob("*_transcript.json")):
+        items = json.loads(t_file.read_text(encoding="utf-8"))
+        if isinstance(items, list):
+            transcripts.extend(x for x in items if isinstance(x, dict))
+    vlm_file = cache_dir / "vlm_results.jsonl"
+    records = _load_annotations(vlm_file) if vlm_file.is_file() else []
+    ctx_file = cache_dir / "course_context.json"
+    ctx = json.loads(ctx_file.read_text(encoding="utf-8")) if ctx_file.is_file() else None
+    return slides, transcripts, records, ctx
+
+
 def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    synth_backend = getattr(args, "synth_backend", "none")
 
     if args.from_bundle:
         bundle = json.loads(Path(args.from_bundle).read_text(encoding="utf-8"))
@@ -128,55 +145,51 @@ def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
             bundle["course_title"] = args.title
         if args.slug:
             bundle["course_slug"] = args.slug
+        if synth_backend != "none":
+            bundle = synthesize_bundle(bundle, backend=synth_backend)
     else:
-        manifest_path = Path(args.manifest) if args.manifest else (out_dir / "task_manifest.json")
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
-        slides = manifest.get("slides", [])
-        transcript_segments = manifest.get("transcript_segments", [])
-        kf_by_path = {k.get("image_path"): k for k in manifest.get("keyframes", []) if isinstance(k, dict)}
+        course_context: dict[str, Any] | None = None
+        raw_records: list[dict[str, Any]] = []
+        if getattr(args, "from_cache", None):
+            cache_dir = Path(args.from_cache)
+            slides, transcript_segments, raw_records, course_context = _load_cache_inputs(cache_dir)
+            kf_by_path: dict[str, dict[str, Any]] = {}
+            ctx_cache_path = cache_dir / "course_context.json"
+        else:
+            manifest_path = Path(args.manifest) if args.manifest else (out_dir / "task_manifest.json")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+            slides = manifest.get("slides", [])
+            transcript_segments = manifest.get("transcript_segments", [])
+            kf_by_path = {k.get("image_path"): k for k in manifest.get("keyframes", []) if isinstance(k, dict)}
+            if args.from_annotations:
+                raw_records = _load_annotations(Path(args.from_annotations))
+            ctx_cache_path = out_dir / "_cache" / "course_context.json"
 
-        gui_steps: list[dict[str, Any]] = []
-        whiteboards: list[dict[str, Any]] = []
-        if args.from_annotations:
-            for rec in _load_annotations(Path(args.from_annotations)):
-                parsed = parse_vlm_response(json.dumps(rec)) if "marks" not in rec or "box_2d" in json.dumps(rec) else rec
-                img_path = str(rec.get("image_path") or "")
-                meta = kf_by_path.get(img_path, {})
-                src_vid = str(rec.get("source_video") or meta.get("source_video") or "lesson.mp4")
-                ts_sec = float(rec.get("timestamp_sec") if rec.get("timestamp_sec") is not None else meta.get("timestamp_sec", 0.0))
-                kind = str(parsed.get("kind") or rec.get("kind") or "OTHER").upper()
-                if kind == "GUI_DEMO":
-                    gui_steps.append({
-                        "source_video": src_vid,
-                        "timestamp_sec": ts_sec,
-                        "app_name": parsed.get("app_or_topic") or rec.get("app_name") or "Classroom App",
-                        "action_title": parsed.get("action_title") or "",
-                        "instructions": parsed.get("details") or parsed.get("summary") or "",
-                        "summary": parsed.get("summary") or "",
-                        "key_concept": parsed.get("key_concept") or "",
-                        "cmd": parsed.get("cmd") or "",
-                        "trap": parsed.get("trap") or "",
-                        "marks": parsed.get("marks") or [],
-                        "hotspot": parsed.get("hotspot"),
-                        "check": parsed.get("check"),
-                        "image_path": img_path,
-                    })
-                elif kind in ("WHITEBOARD", "SLIDE_ANNOTATED"):
-                    whiteboards.append({
-                        "source_video": src_vid,
-                        "timestamp_sec": ts_sec,
-                        "topic": parsed.get("app_or_topic") or rec.get("topic") or "Whiteboard",
-                        "action_title": parsed.get("action_title") or "",
-                        "transcription": parsed.get("details") or parsed.get("summary") or "",
-                        "summary": parsed.get("summary") or "",
-                        "key_concept": parsed.get("key_concept") or "",
-                        "trap": parsed.get("trap") or "",
-                        "marks": parsed.get("marks") or [],
-                        "hotspot": parsed.get("hotspot"),
-                        "check": parsed.get("check"),
-                        "image_path": img_path,
-                    })
+        normalized_records: list[dict[str, Any]] = []
+        for rec in raw_records:
+            raw_dump = json.dumps(rec)
+            parsed = parse_vlm_response(raw_dump) if "marks" not in rec or "box_2d" in raw_dump else rec
+            img_path = str(rec.get("image_path") or "")
+            meta = kf_by_path.get(img_path, {})
+            src_vid = str(rec.get("source_video") or meta.get("source_video") or "lesson.mp4")
+            ts_sec = float(rec.get("timestamp_sec") if rec.get("timestamp_sec") is not None else meta.get("timestamp_sec", 0.0))
+            normalized_records.append({
+                **parsed,
+                "source_video": src_vid,
+                "timestamp_sec": ts_sec,
+                "image_path": img_path,
+                "app_or_topic": parsed.get("app_or_topic") or rec.get("app_name") or rec.get("topic") or "",
+            })
 
+        if course_context is None and synth_backend != "none" and transcript_segments:
+            course_context = build_course_context(
+                transcript_segments,
+                slides=slides,
+                backend=synth_backend,
+                cache_path=ctx_cache_path,
+            )
+
+        gui_steps, whiteboards = vlm_records_to_events(normalized_records)
         bundle = build_course_bundle(
             course_title=args.title,
             course_slug=args.slug,
@@ -184,7 +197,10 @@ def cmd_build(args: argparse.Namespace) -> dict[str, Any]:
             transcript_segments=transcript_segments,
             gui_steps=gui_steps,
             whiteboards=whiteboards,
+            course_context=course_context,
         )
+        if synth_backend != "none":
+            bundle = synthesize_bundle(bundle, course_context, backend=synth_backend)
 
     bundle_path = out_dir / "course_bundle.json"
     db_path = out_dir / "course_kb.sqlite"
@@ -259,6 +275,8 @@ def main(argv: list[str] | None = None) -> int:
     p_bld.add_argument("--slug", required=True)
     p_bld.add_argument("--from-bundle", help="Path to existing course_bundle.json")
     p_bld.add_argument("--from-annotations", help="Path to JSONL/JSON native-vision annotations")
+    p_bld.add_argument("--from-cache", help="Path to Colab _cache directory (slides.json, *_transcript.json, vlm_results.jsonl)")
+    p_bld.add_argument("--synth-backend", choices=["none", "auto", "gemini"], default="none")
     p_bld.add_argument("--manifest", help="Path to task_manifest.json")
     p_bld.add_argument("--metro-dir", help="Path to metro-study-guide repo for check/audit/build")
     p_bld.add_argument("--html-out", help="Output path for compiled standalone HTML")

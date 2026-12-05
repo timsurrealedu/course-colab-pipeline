@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import uuid
 from pathlib import Path
@@ -48,7 +49,9 @@ def render_colab_job_script(
     drive_output_folder_id: str | None = None,
     gdrive_token_json: str | None = None,
     whisper_model: str = "large-v3",
-    vlm_model: str = "Qwen/Qwen2.5-VL-7B-Instruct",
+    vlm_model: str = "Qwen/Qwen3-VL-8B-Instruct",
+    synth_backend: str = "auto",
+    skip_drive_upload: bool = False,
 ) -> str:
     """Generate a self-contained Python script to execute on a Colab GPU runtime."""
     folder_id = extract_folder_id(drive_folder_url) if drive_folder_url else ""
@@ -62,8 +65,10 @@ def render_colab_job_script(
         "gdrive_token_json": gdrive_token_json or "",
         "whisper_model": whisper_model,
         "vlm_model": vlm_model,
+        "synth_backend": synth_backend,
+        "skip_drive_upload": skip_drive_upload,
     }
-    return f'''import gc, importlib.util, json, os, re, subprocess, sys
+    return f'''import gc, importlib.util, json, os, re, subprocess, sys, tarfile
 from dataclasses import asdict
 from pathlib import Path
 
@@ -97,6 +102,15 @@ if missing:
     print("[colab_job] Installing:", missing, flush=True)
     run([sys.executable, "-m", "pip", "install", "--no-input", *missing])
 
+try:
+    import transformers as _tf
+    _tf_ver = tuple(int(p) for p in _tf.__version__.split(".")[:2])
+except Exception:
+    _tf_ver = (0, 0)
+if _tf_ver < (4, 57):
+    print("[colab_job] Upgrading transformers>=4.57.0 for Qwen3-VL...", flush=True)
+    run([sys.executable, "-m", "pip", "install", "-q", "--no-input", "--upgrade", "transformers>=4.57.0"])
+
 print("[colab_job] Packages ready. Syncing repo...", flush=True)
 
 repo_dir = Path("/content/course-colab-pipeline")
@@ -108,14 +122,22 @@ sys.path.insert(0, str(repo_dir / "src"))
 
 from faster_whisper import WhisperModel
 import torch
-from transformers import AutoProcessor, BitsAndBytesConfig, Qwen2_5_VLForConditionalGeneration
+from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
 from qwen_vl_utils import process_vision_info
 
-from course_pipeline.bundle_builder import build_course_bundle, build_vlm_keyframe_prompt, parse_vlm_response
+from course_pipeline.bundle_builder import (
+    build_course_bundle,
+    build_transcript_window,
+    build_vlm_keyframe_prompt,
+    find_chapter_context,
+    parse_vlm_response,
+    vlm_records_to_events,
+)
 from course_pipeline.drive_sync import download_drive_folder_tree, sync_public_folder
 from course_pipeline.metro_export import export_to_metro_guide
 from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
 from course_pipeline.qa_index import build_course_index
+from course_pipeline.synthesizer import build_course_context, synthesize_bundle
 from course_pipeline.video_frames import extract_unique_keyframes
 
 work_dir = Path("/content/course_work")
@@ -223,26 +245,57 @@ if mp4_files:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
-gui_steps, whiteboards = [], []
+vlm_records = []
+course_context = {{}}
+local_qwen_runner = None
 if keyframes:
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0
     model_id = CFG["vlm_model"]
-    if vram_gb < 20 and model_id == "Qwen/Qwen2.5-VL-7B-Instruct":
-        model_id = "Qwen/Qwen2.5-VL-3B-Instruct"
+    if vram_gb < 20 and model_id == "Qwen/Qwen3-VL-8B-Instruct":
+        model_id = "Qwen/Qwen3-VL-4B-Instruct"
     print(f"[colab_job] Loading {{model_id}} (GPU VRAM: {{vram_gb:.1f}} GB) for {{len(keyframes)}} keyframes...", flush=True)
     if vram_gb < 20:
         bnb_cfg = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_compute_dtype=torch.float16)
-        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, quantization_config=bnb_cfg, device_map="auto")
+        vlm = AutoModelForImageTextToText.from_pretrained(model_id, quantization_config=bnb_cfg, device_map="auto")
     else:
-        vlm = Qwen2_5_VLForConditionalGeneration.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
+        vlm = AutoModelForImageTextToText.from_pretrained(model_id, torch_dtype=torch.bfloat16, device_map="auto")
     processor = AutoProcessor.from_pretrained(model_id, min_pixels=128 * 28 * 28, max_pixels=512 * 28 * 28)
+    def local_qwen_runner(prompt_txt, max_toks=2048):
+        msgs = [{{"role": "user", "content": [{{"type": "text", "text": prompt_txt}}]}}]
+        txt = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
+        inp = processor(text=[txt], padding=True, return_tensors="pt").to("cuda")
+        with torch.inference_mode():
+            out_ids = vlm.generate(**inp, max_new_tokens=max_toks)
+        ans = processor.batch_decode(out_ids[:, inp.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
+        del inp, out_ids
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        return ans
+
+    course_context = build_course_context(
+        transcript_segments,
+        slides=slides_data,
+        backend=CFG["synth_backend"],
+        local_runner=local_qwen_runner,
+        cache_path=cache_dir / "course_context.json",
+    )
     compact_vlm = vram_gb < 20
-    max_new_toks = 380 if compact_vlm else 520
+    max_new_toks = 240 if compact_vlm else 320
     for idx, kf in enumerate(keyframes, start=1):
-        nearby = " ".join(s["text"] for s in transcript_segments if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20)
+        ch_ctx = find_chapter_context(course_context, kf.source_video, kf.timestamp_sec)
+        if ch_ctx and ch_ctx.get("skip_vlm"):
+            continue
+        nearby = build_transcript_window(transcript_segments, kf.source_video, kf.timestamp_sec)
         has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
-        prompt = build_vlm_keyframe_prompt(nearby, has_prev=has_prev, compact=compact_vlm)
+        prompt = build_vlm_keyframe_prompt(
+            nearby,
+            has_prev=has_prev,
+            compact=compact_vlm,
+            source_video=kf.source_video,
+            timestamp_sec=kf.timestamp_sec,
+            chapter_context=ch_ctx,
+        )
         content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
         messages = [{{"role": "user", "content": content}}]
         text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
@@ -253,46 +306,30 @@ if keyframes:
         answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
         del inputs, out_ids
         parsed = parse_vlm_response(answer)
-        if parsed["kind"] == "GUI_DEMO":
-            gui_steps.append({{
-                "source_video": kf.source_video,
-                "timestamp_sec": kf.timestamp_sec,
-                "app_name": parsed["app_or_topic"] or "App",
-                "action_title": parsed.get("action_title") or "",
-                "instructions": parsed["details"] or parsed["summary"],
-                "summary": parsed["summary"],
-                "key_concept": parsed["key_concept"],
-                "cmd": parsed.get("cmd") or "",
-                "trap": parsed.get("trap") or "",
-                "marks": parsed.get("marks") or [],
-                "hotspot": parsed.get("hotspot"),
-                "check": parsed.get("check"),
-                "image_path": kf.image_path,
-            }})
-        elif parsed["kind"] in ("WHITEBOARD", "SLIDE_ANNOTATED"):
-            whiteboards.append({{
-                "source_video": kf.source_video,
-                "timestamp_sec": kf.timestamp_sec,
-                "topic": parsed["app_or_topic"] or "Whiteboard",
-                "action_title": parsed.get("action_title") or "",
-                "transcription": parsed["details"] or parsed["summary"],
-                "summary": parsed["summary"],
-                "key_concept": parsed["key_concept"],
-                "trap": parsed.get("trap") or "",
-                "marks": parsed.get("marks") or [],
-                "hotspot": parsed.get("hotspot"),
-                "check": parsed.get("check"),
-                "image_path": kf.image_path,
-            }})
+        vlm_records.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "image_path": kf.image_path, **parsed}})
         if idx % 10 == 0 or idx == len(keyframes):
             print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)
 
-bundle = build_course_bundle(CFG["course_title"], CFG["course_slug"], slides_data, transcript_segments, gui_steps, whiteboards)
+gui_steps, whiteboards = vlm_records_to_events(vlm_records)
+bundle = build_course_bundle(CFG["course_title"], CFG["course_slug"], slides_data, transcript_segments, gui_steps, whiteboards, course_context=course_context)
+bundle = synthesize_bundle(bundle, course_context, backend=CFG["synth_backend"], local_runner=local_qwen_runner)
+(cache_dir / "vlm_results.jsonl").write_text(
+    "".join(json.dumps(r, ensure_ascii=False) + "\\n" for r in vlm_records),
+    encoding="utf-8",
+)
 (out_dir / "course_bundle.json").write_text(json.dumps(bundle, ensure_ascii=False, indent=2), encoding="utf-8")
 build_course_index(bundle, out_dir / "course_kb.sqlite")
 metro_dir = export_to_metro_guide(bundle, out_dir / CFG["course_slug"])
 
-if token_path and (CFG["drive_output_folder_id"] or CFG["drive_folder_id"]):
+tar_path = work_dir / "output_bundle.tar.gz"
+with tarfile.open(tar_path, "w:gz") as tf:
+    for rel in ("course_bundle.json", "course_kb.sqlite", CFG["course_slug"], "_cache/course_context.json", "_cache/vlm_results.jsonl"):
+        p = out_dir / rel
+        if p.exists():
+            tf.add(p, arcname=rel)
+print("[colab_job] Packed output bundle:", tar_path, flush=True)
+
+if not CFG.get("skip_drive_upload") and token_path and (CFG["drive_output_folder_id"] or CFG["drive_folder_id"]):
     from googleapiclient.http import MediaFileUpload
     from course_pipeline.drive_sync import _build_drive_service, _ensure_drive_folder
     svc = _build_drive_service(token_path=token_path)
@@ -323,6 +360,8 @@ def run_on_colab(
     auth_mode: str = "oauth2",
     token_path: str | Path = DEFAULT_TOKEN_PATH,
     capture_output: bool = False,
+    synth_backend: str = "auto",
+    local_out_dir: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Provision a Colab GPU VM via google-colab-cli, execute the multimodal pipeline, and tear down."""
     ok, msg = check_colab_auth(auth_mode=auth_mode)
@@ -336,6 +375,8 @@ def run_on_colab(
         drive_folder_url=drive_folder_url,
         drive_output_folder_id=drive_output_folder_id,
         gdrive_token_json=tok_json,
+        synth_backend=synth_backend,
+        skip_drive_upload=bool(local_out_dir and not drive_output_folder_id),
     )
 
     colab_bin = shutil.which("colab") or "colab"
@@ -361,13 +402,28 @@ def run_on_colab(
                     capture_output=capture_output,
                 )
                 try:
-                    return subprocess.run(
+                    res = subprocess.run(
                         [*base_cmd, "exec", "-s", session_name, "--timeout", "0", "-f", str(script_path)],
                         stdin=subprocess.DEVNULL,
                         check=True,
                         text=True,
                         capture_output=capture_output,
                     )
+                    if local_out_dir:
+                        dest_dir = Path(local_out_dir)
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        tar_dest = dest_dir / "output_bundle.tar.gz"
+                        subprocess.run(
+                            [*base_cmd, "download", "-s", session_name, "/content/course_work/output_bundle.tar.gz", str(tar_dest)],
+                            stdin=subprocess.DEVNULL,
+                            check=True,
+                            text=True,
+                            capture_output=capture_output,
+                        )
+                        with tarfile.open(tar_dest, "r:gz") as tf:
+                            tf.extractall(dest_dir, filter="data")
+                        print(f"[colab_runner] Extracted outputs to {dest_dir}", flush=True)
+                    return res
                 finally:
                     subprocess.run(
                         [*base_cmd, "stop", "-s", session_name],
@@ -397,6 +453,8 @@ def main() -> int:
     parser.add_argument("--title", default="Course Study Guide")
     parser.add_argument("--slug", default="course-guide")
     parser.add_argument("--gpu", default="auto", help="Colab GPU (auto tries L4->A100->T4, or specify T4/L4/G4/A100/H100)")
+    parser.add_argument("--synth-backend", choices=["auto", "gemini", "local_qwen", "none"], default="auto")
+    parser.add_argument("--local-out", help="Download output_bundle.tar.gz to this local directory before stopping VM")
     args = parser.parse_args()
 
     if args.check_auth:
@@ -416,6 +474,8 @@ def main() -> int:
         gpu=args.gpu,
         auth_mode=args.auth_mode,
         capture_output=False,
+        synth_backend=args.synth_backend,
+        local_out_dir=args.local_out,
     )
     if proc.stdout:
         print(proc.stdout)

@@ -7,7 +7,18 @@ import re
 from collections import defaultdict
 from typing import Any
 
-VALID_KINDS = {"GUI_DEMO", "WHITEBOARD", "SLIDE_ANNOTATED", "SLIDE", "OTHER"}
+VALID_KINDS = {
+    "GUI_DEMO",
+    "GUI_ACTION",
+    "GUI_INSPECTION",
+    "TERMINAL",
+    "WHITEBOARD",
+    "SLIDE_ANNOTATED",
+    "SLIDE",
+    "OTHER",
+}
+GUI_KINDS = {"GUI_DEMO", "GUI_ACTION", "GUI_INSPECTION", "TERMINAL"}
+BOARD_KINDS = {"WHITEBOARD", "SLIDE_ANNOTATED"}
 VALID_MARK_KINDS = {"box", "circle", "click", "type", "highlight", "arrow"}
 VALID_ROLES = {"v", "c", "r", "k", "g", "a"}
 EDGE_MIN = 12.0
@@ -195,8 +206,92 @@ def normalize_check(raw_check: Any) -> dict[str, str] | None:
     }
 
 
-def build_vlm_keyframe_prompt(nearby_text: str, has_prev: bool = False, compact: bool = False) -> str:
-    """Build the shared grounded VLM prompt for Gemini, Colab runner, and notebook."""
+def build_transcript_window(
+    transcript_segments: list[dict[str, Any]],
+    source_video: str,
+    timestamp_sec: float,
+    before_sec: float = 45.0,
+    after_sec: float = 45.0,
+    before_chars: int = 600,
+    after_chars: int = 800,
+) -> str:
+    """Return symmetric [Before] and [At/After] spoken context using interval overlap."""
+    matches: list[tuple[float, float, str]] = []
+    lo, hi = timestamp_sec - before_sec, timestamp_sec + after_sec
+    for seg in transcript_segments:
+        if seg.get("source_video") != source_video:
+            continue
+        txt = str(seg.get("text") or "").strip()
+        if not txt:
+            continue
+        s_sec = _num(seg.get("start_sec"))
+        if s_sec is None:
+            continue
+        e_sec = _num(seg.get("end_sec"))
+        if e_sec is None:
+            e_sec = s_sec
+        if e_sec >= lo and s_sec <= hi:
+            matches.append((s_sec, e_sec, txt))
+    if not matches:
+        return ""
+    matches.sort(key=lambda x: (x[0], x[1]))
+    before_txt = " ".join(txt for _, e_sec, txt in matches if e_sec < timestamp_sec).strip()
+    after_txt = " ".join(txt for _, e_sec, txt in matches if e_sec >= timestamp_sec).strip()
+    parts: list[str] = []
+    if before_txt:
+        parts.append(f"[Before]: {before_txt[-before_chars:]}")
+    if after_txt:
+        parts.append(f"[At/After]: {after_txt[:after_chars]}")
+    return "\n".join(parts)
+
+
+def find_chapter_context(
+    course_context: dict[str, Any] | None,
+    source_video: str,
+    timestamp_sec: float,
+) -> dict[str, Any] | None:
+    """Find the Pass 0 chapter covering timestamp_sec, enriched with file/env rules."""
+    if not isinstance(course_context, dict):
+        return None
+    videos = course_context.get("videos")
+    if not isinstance(videos, dict):
+        return None
+    v_meta = videos.get(source_video)
+    if not isinstance(v_meta, dict):
+        return None
+    chapters = [c for c in (v_meta.get("chapters") or []) if isinstance(c, dict)]
+    if not chapters:
+        return None
+
+    chosen = next(
+        (
+            c
+            for c in chapters
+            if (_num(c.get("start_sec")) or 0.0) <= timestamp_sec <= (_num(c.get("end_sec")) or 0.0)
+        ),
+        None,
+    )
+    if chosen is None:
+        preceding = [c for c in chapters if (_num(c.get("start_sec")) or 0.0) <= timestamp_sec]
+        chosen = max(preceding, key=lambda c: _num(c.get("start_sec")) or 0.0) if preceding else chapters[0]
+
+    return {
+        **chosen,
+        "files_and_syntax": course_context.get("files_and_syntax") or [],
+        "environments": course_context.get("environments") or [],
+    }
+
+
+def build_vlm_keyframe_prompt(
+    nearby_text: str,
+    has_prev: bool = False,
+    compact: bool = False,
+    *,
+    source_video: str = "",
+    timestamp_sec: float | None = None,
+    chapter_context: dict[str, Any] | None = None,
+) -> str:
+    """Build the shared grounded VLM perception prompt for Gemini, Colab runner, and notebook."""
     frame_note = (
         "Image 1 is the previous screen state; Image 2 is the new state. "
         "Compare them carefully and place marks on Image 2 only. "
@@ -204,39 +299,63 @@ def build_vlm_keyframe_prompt(nearby_text: str, has_prev: bool = False, compact:
         else ""
     )
     max_marks = 2 if compact else 4
-    extra_keys = (
-        ""
-        if compact
-        else (
-            '  "hotspot": {"q": "Click where...", "box_2d": [ymin, xmin, ymax, xmax], "ok": "...", "hint": "..."} or null,\n'
-            '  "check": {"q": "<domain question>", "correct": "...", "wrong": "...", "why_ok": "...", "why_wrong": "..."} or null,\n'
-        )
+    ctx_lines: list[str] = []
+    if source_video or timestamp_sec is not None:
+        ts_part = f" @ {_format_ts(timestamp_sec)}" if timestamp_sec is not None else ""
+        ctx_lines.append(f"Video: {source_video or 'lesson'}{ts_part}")
+    ch_mode = None
+    if isinstance(chapter_context, dict):
+        ch_mode = str(chapter_context.get("mode") or "").strip() or None
+        ch_title = str(chapter_context.get("title") or "").strip()
+        ch_brief = str(chapter_context.get("brief") or "").strip()
+        if ch_title or ch_mode:
+            ctx_lines.append(f"Chapter ({ch_mode or 'general'}): {ch_title} — {ch_brief[:160]}".strip(" —"))
+        files = [
+            f"{f.get('name')}({f.get('role')})"
+            for f in (chapter_context.get("files_and_syntax") or [])[:4]
+            if isinstance(f, dict) and f.get("name")
+        ]
+        envs = [
+            str(e.get("canonical_cmd") or "")
+            for e in (chapter_context.get("environments") or [])[:3]
+            if isinstance(e, dict) and e.get("canonical_cmd")
+        ]
+        if files:
+            ctx_lines.append("Files: " + ", ".join(files))
+        if envs:
+            ctx_lines.append("Canonical envs: " + ", ".join(envs))
+    ctx_block = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
+
+    include_hotspot = (not compact) and (ch_mode is None or ch_mode == "student_workflow")
+    hotspot_line = (
+        '  "hotspot": {"q": "Click where...", "box_2d": [ymin, xmin, ymax, xmax], "ok": "...", "hint": "..."} or null,\n'
+        if include_hotspot
+        else ""
     )
     return (
         f"{frame_note}"
-        "Return valid JSON only with these keys:\n"
+        f"{ctx_block}"
+        "Observe what is visually shown and return valid JSON only with these keys:\n"
         "{\n"
-        '  "kind": "GUI_DEMO" | "WHITEBOARD" | "SLIDE_ANNOTATED" | "SLIDE" | "OTHER",\n'
+        '  "kind": "GUI_ACTION" | "GUI_INSPECTION" | "TERMINAL" | "WHITEBOARD" | "SLIDE_ANNOTATED" | "SLIDE" | "OTHER",\n'
         '  "app_or_topic": "<concise app/window name or whiteboard topic>",\n'
-        '  "action_title": "<3-7 word imperative step title>",\n'
-        '  "summary": "<one plain-English sentence, <=26 words>",\n'
-        '  "details": "<exact menus/buttons clicked, values entered, or equations/diagrams>",\n'
-        '  "key_concept": "<short concept name, <=48 chars>",\n'
-        '  "cmd": "<exact terminal command or input value if applicable, else empty string>",\n'
-        '  "trap": "<concrete student mistake to avoid, else empty string>",\n'
-        f'  "marks": [{{"kind": "box"|"circle"|"click"|"type"|"highlight"|"arrow", "label": "<short label>", '
+        '  "observed_change": "<neutral factual description of what is shown or changed; <=28 words>",\n'
+        '  "ocr_cmd_or_values": "<exact terminal command, file path, cell text, or equation visible, else empty string>",\n'
+        '  "is_presenter_local": false,\n'
+        f'  "marks": [{{"kind": "box"|"circle"|"click"|"type"|"highlight"|"arrow", "label": "<short factual label>", '
         '"box_2d": [ymin, xmin, ymax, xmax], "value": "<optional>", "role": "v"|"c"|"r"|"k"|"g"|"a"}}],\n'
-        f"{extra_keys}"
+        f"{hotspot_line}"
         "}\n"
         f"Rules: Put 0-{max_marks} tight 0..1000 marks directly on the active button, cell, text, or equation "
         "(never empty background; keep coordinates inside [12, 988]; for arrow use from:[x,y], to:[x,y]). "
-        "Never ask meta-questions about slides, timestamps, or notes.\n"
-        f"Spoken context (+/-20s): {nearby_text[:800]}"
+        "Do NOT invent instructions to create or edit a file unless the transcript explicitly says students must create/edit it. "
+        "Set is_presenter_local=true if paths/conda envs look specific to the presenter's machine.\n"
+        f"Spoken context:\n{nearby_text[:1600]}"
     )
 
 
 def parse_vlm_response(raw_text: str) -> dict[str, Any]:
-    """Parse structured JSON (or fallback text) from VLM keyframe analysis."""
+    """Parse structured JSON (perception or legacy schema, or fallback text) from VLM output."""
     cleaned = raw_text.strip()
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
     candidate = fenced.group(1) if fenced else cleaned
@@ -251,14 +370,28 @@ def parse_vlm_response(raw_text: str) -> dict[str, Any]:
             kind = str(data.get("kind", "OTHER")).upper().strip()
             if kind not in VALID_KINDS:
                 kind = "OTHER"
+            observed = str(data.get("observed_change") or "").strip()
+            ocr_cmd = str(data.get("ocr_cmd_or_values") or "").strip()
+            summary = str(data.get("summary") or observed).strip()
+            details = str(
+                data.get("details")
+                or data.get("instructions")
+                or data.get("transcription")
+                or observed
+                or summary
+            ).strip()
+            cmd = str(data.get("cmd") or ocr_cmd).strip()
             return {
                 "kind": kind,
                 "app_or_topic": str(data.get("app_or_topic") or data.get("topic") or data.get("app_name") or "").strip(),
                 "action_title": str(data.get("action_title") or "").strip(),
-                "summary": str(data.get("summary") or "").strip(),
-                "details": str(data.get("details") or data.get("instructions") or data.get("transcription") or "").strip(),
+                "observed_change": observed or details,
+                "ocr_cmd_or_values": ocr_cmd or cmd,
+                "is_presenter_local": bool(data.get("is_presenter_local", False)),
+                "summary": summary,
+                "details": details,
                 "key_concept": str(data.get("key_concept") or "").strip(),
-                "cmd": str(data.get("cmd") or "").strip(),
+                "cmd": cmd,
                 "trap": str(data.get("trap") or "").strip(),
                 "marks": normalize_marks(data.get("marks")),
                 "hotspot": normalize_hotspot(data.get("hotspot")),
@@ -270,7 +403,7 @@ def parse_vlm_response(raw_text: str) -> dict[str, Any]:
     fields: dict[str, str] = {}
     for ln in cleaned.splitlines():
         m = re.match(
-            r"^\s*(kind|app_or_topic|topic|app_name|action_title|summary|details|key_concept|cmd|trap)\s*:\s*(.+)$",
+            r"^\s*(kind|app_or_topic|topic|app_name|action_title|observed_change|ocr_cmd_or_values|summary|details|key_concept|cmd|trap)\s*:\s*(.+)$",
             ln,
             re.IGNORECASE,
         )
@@ -281,31 +414,78 @@ def parse_vlm_response(raw_text: str) -> dict[str, Any]:
     raw_kind = fields.get("kind", "").upper()
     if raw_kind in VALID_KINDS:
         kind = raw_kind
-    elif "GUI_DEMO" in upper:
-        kind = "GUI_DEMO"
-    elif "WHITEBOARD" in upper:
-        kind = "WHITEBOARD"
-    elif "SLIDE_ANNOTATED" in upper:
-        kind = "SLIDE_ANNOTATED"
-    elif "SLIDE" in upper:
-        kind = "SLIDE"
     else:
-        kind = "OTHER"
+        kind = next((k for k in ("GUI_ACTION", "GUI_INSPECTION", "GUI_DEMO", "TERMINAL", "WHITEBOARD", "SLIDE_ANNOTATED", "SLIDE") if k in upper), "OTHER")
 
     first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().startswith("```")), "")
+    observed = fields.get("observed_change") or fields.get("summary") or first_line[:160]
+    details = fields.get("details") or fields.get("observed_change") or cleaned
+    cmd = fields.get("cmd") or fields.get("ocr_cmd_or_values") or ""
     return {
         "kind": kind,
-        "app_or_topic": fields.get("app_or_topic") or fields.get("topic") or fields.get("app_name") or ("Classroom App" if kind == "GUI_DEMO" else "Whiteboard"),
+        "app_or_topic": fields.get("app_or_topic") or fields.get("topic") or fields.get("app_name") or ("Classroom App" if kind in GUI_KINDS else "Whiteboard"),
         "action_title": fields.get("action_title") or "",
-        "summary": fields.get("summary") or first_line[:160],
-        "details": fields.get("details") or cleaned,
+        "observed_change": observed,
+        "ocr_cmd_or_values": cmd,
+        "is_presenter_local": False,
+        "summary": fields.get("summary") or observed,
+        "details": details,
         "key_concept": fields.get("key_concept") or "",
-        "cmd": fields.get("cmd") or "",
+        "cmd": cmd,
         "trap": fields.get("trap") or "",
         "marks": [],
         "hotspot": None,
         "check": None,
     }
+
+
+def vlm_records_to_events(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert parsed VLM keyframe records (perception or legacy) into (gui_steps, whiteboards)."""
+    gui_steps: list[dict[str, Any]] = []
+    whiteboards: list[dict[str, Any]] = []
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        kind = str(rec.get("kind") or "OTHER").upper().strip()
+        observed = str(rec.get("observed_change") or "").strip()
+        if kind in GUI_KINDS:
+            gui_steps.append({
+                "source_video": rec.get("source_video", "lesson.mp4"),
+                "timestamp_sec": float(rec.get("timestamp_sec") or 0.0),
+                "kind": kind,
+                "app_name": rec.get("app_or_topic") or rec.get("app_name") or "Classroom App",
+                "action_title": rec.get("action_title") or "",
+                "observed_change": observed,
+                "instructions": rec.get("details") or rec.get("instructions") or observed or rec.get("summary") or "",
+                "summary": rec.get("summary") or observed,
+                "key_concept": rec.get("key_concept") or "",
+                "cmd": rec.get("cmd") or rec.get("ocr_cmd_or_values") or "",
+                "is_presenter_local": bool(rec.get("is_presenter_local", False)),
+                "trap": rec.get("trap") or "",
+                "marks": rec.get("marks") or [],
+                "hotspot": rec.get("hotspot"),
+                "check": rec.get("check"),
+                "image_path": rec.get("image_path", ""),
+            })
+        elif kind in BOARD_KINDS:
+            whiteboards.append({
+                "source_video": rec.get("source_video", "lesson.mp4"),
+                "timestamp_sec": float(rec.get("timestamp_sec") or 0.0),
+                "kind": kind,
+                "topic": rec.get("app_or_topic") or rec.get("topic") or ("Annotated Slide" if kind == "SLIDE_ANNOTATED" else "Whiteboard"),
+                "action_title": rec.get("action_title") or "",
+                "observed_change": observed,
+                "transcription": rec.get("details") or rec.get("transcription") or observed or rec.get("summary") or "",
+                "summary": rec.get("summary") or observed,
+                "key_concept": rec.get("key_concept") or "",
+                "is_presenter_local": bool(rec.get("is_presenter_local", False)),
+                "trap": rec.get("trap") or "",
+                "marks": rec.get("marks") or [],
+                "hotspot": rec.get("hotspot"),
+                "check": rec.get("check"),
+                "image_path": rec.get("image_path", ""),
+            })
+    return gui_steps, whiteboards
 
 
 def _short_label(raw: str | None, fallback: str) -> str:
@@ -318,6 +498,99 @@ def _short_label(raw: str | None, fallback: str) -> str:
     return (cut or txt[:18]).rstrip(" ·:-")
 
 
+def _build_station_from_bucket(
+    video_name: str,
+    stem: str,
+    start_t: float,
+    end_t: float,
+    b: dict[str, list[dict[str, Any]]],
+    station_idx: int,
+    chapter: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    span_label = f"{_format_ts(start_t)}-{_format_ts(end_t)}"
+    # Prefer action/terminal steps over passive inspection when picking lead GUI step
+    lead_gui = next(
+        (g for g in b["gui_steps"] if str(g.get("kind") or "").upper() != "GUI_INSPECTION"),
+        b["gui_steps"][0] if b["gui_steps"] else None,
+    )
+    lead_wb = b["whiteboards"][0] if b["whiteboards"] else None
+    lead_quote = b["verbatim"][0]["text"] if b["verbatim"] else ""
+    events = [*b["gui_steps"], *b["whiteboards"]]
+
+    ch_title = str(chapter.get("title") or "").strip() if chapter else ""
+    ch_brief = str(chapter.get("brief") or "").strip() if chapter else ""
+    ch_mode = str(chapter.get("mode") or "").strip() if chapter else ""
+
+    topic = (
+        ch_title
+        or (lead_gui.get("action_title") if lead_gui else None)
+        or (lead_wb.get("action_title") if lead_wb else None)
+        or (lead_wb.get("topic") if lead_wb else None)
+        or (lead_gui.get("app_name") if lead_gui else None)
+        or f"{stem} ({span_label})"
+    )
+    bigidea = (
+        ch_brief
+        or (lead_gui.get("summary") if lead_gui else None)
+        or (lead_wb.get("summary") if lead_wb else None)
+        or (lead_wb.get("transcription") if lead_wb else None)
+        or (lead_gui.get("instructions") if lead_gui else None)
+        or lead_quote
+        or f"Walkthrough and lecture notes from {stem} during {span_label}."
+    )
+    term = (
+        (lead_wb.get("key_concept") if lead_wb else None)
+        or (lead_gui.get("key_concept") if lead_gui else None)
+        or ch_title
+        or (lead_wb.get("topic") if lead_wb else None)
+        or topic
+    )
+    term_desc = (
+        (lead_wb.get("summary") if lead_wb else None)
+        or (lead_gui.get("summary") if lead_gui else None)
+        or ch_brief
+        or (lead_gui.get("instructions") if lead_gui else None)
+        or (lead_wb.get("transcription") if lead_wb else None)
+        or lead_quote
+        or f"Concepts and visual actions demonstrated during {span_label}."
+    )
+    example = (
+        f"{lead_gui.get('app_name', 'App')}: {lead_gui.get('instructions', '')}"
+        if lead_gui
+        else (lead_wb.get("transcription", "") if lead_wb else lead_quote)
+    )
+    traps = [str(ev["trap"]).strip() for ev in events if str(ev.get("trap") or "").strip()]
+    best_check = next((ev.get("check") for ev in events if isinstance(ev.get("check"), dict)), None)
+    short_cand = (
+        ch_title
+        or (lead_gui.get("key_concept") if lead_gui else None)
+        or (lead_wb.get("key_concept") if lead_wb else None)
+        or (lead_gui.get("action_title") if lead_gui else None)
+        or (lead_wb.get("topic") if lead_wb else None)
+    )
+    short = _short_label(short_cand, f"Part {station_idx} · {_format_ts(start_t)}")
+
+    stn: dict[str, Any] = {
+        "short": short,
+        "title": str(topic)[:90],
+        "source_video": video_name,
+        "session_label": stem,
+        "bigidea": str(bigidea),
+        "term": str(term)[:80],
+        "term_desc": str(term_desc),
+        "example": str(example or f"Inspect the walkthrough steps for {topic}."),
+        "traps": traps,
+        "check": best_check,
+        "slides": [],
+        "gui_steps": b["gui_steps"],
+        "whiteboards": b["whiteboards"],
+        "verbatim": b["verbatim"],
+    }
+    if ch_mode:
+        stn["mode"] = ch_mode
+    return stn
+
+
 def _chunk_video_events(
     video_name: str,
     transcripts: list[dict[str, Any]],
@@ -325,8 +598,70 @@ def _chunk_video_events(
     whiteboards: list[dict[str, Any]],
     max_stations: int = 7,
     target_window_sec: float = 1200.0,
+    chapters: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Split one lecture video into chronological stations (at most max_stations)."""
+    """Split one lecture video into Pass 0 semantic chapters or chronological buckets."""
+    stem = re.sub(r"\.[^.]+$", "", video_name)
+    valid_chapters = [c for c in (chapters or []) if isinstance(c, dict)]
+    active_chapters = [c for c in valid_chapters if not c.get("skip_vlm")] or valid_chapters
+    if active_chapters:
+        active_chapters.sort(key=lambda c: float(c.get("start_sec", 0.0)))
+        while len(active_chapters) > max_stations:
+            # Merge the two shortest adjacent chapters to stay within Metro's station cap
+            best_i = min(
+                range(len(active_chapters) - 1),
+                key=lambda i: (float(active_chapters[i + 1].get("end_sec", 0.0)) - float(active_chapters[i].get("start_sec", 0.0))),
+            )
+            a, b_ch = active_chapters[best_i], active_chapters[best_i + 1]
+            merged = {
+                **a,
+                "end_sec": max(float(a.get("end_sec", 0.0)), float(b_ch.get("end_sec", 0.0))),
+                "title": f"{a.get('title', '')} & {b_ch.get('title', '')}".strip(" &")[:90],
+                "brief": f"{a.get('brief', '')} {b_ch.get('brief', '')}".strip(),
+            }
+            active_chapters[best_i : best_i + 2] = [merged]
+
+        ch_buckets: list[dict[str, list[dict[str, Any]]]] = [
+            {"verbatim": [], "gui_steps": [], "whiteboards": []} for _ in active_chapters
+        ]
+
+        def _ch_idx(ts: float) -> int:
+            for i, c in enumerate(active_chapters):
+                if float(c.get("start_sec", 0.0)) <= ts <= float(c.get("end_sec", 0.0)):
+                    return i
+            return min(
+                range(len(active_chapters)),
+                key=lambda i: min(
+                    abs(ts - float(active_chapters[i].get("start_sec", 0.0))),
+                    abs(ts - float(active_chapters[i].get("end_sec", 0.0))),
+                ),
+            )
+
+        for seg in transcripts:
+            ch_buckets[_ch_idx(float(seg.get("start_sec", 0.0)))]["verbatim"].append(seg)
+        for gui in gui_steps:
+            ch_buckets[_ch_idx(float(gui.get("timestamp_sec", 0.0)))]["gui_steps"].append(gui)
+        for wb in whiteboards:
+            ch_buckets[_ch_idx(float(wb.get("timestamp_sec", 0.0)))]["whiteboards"].append(wb)
+
+        stations: list[dict[str, Any]] = []
+        for ch, b in zip(active_chapters, ch_buckets):
+            if not (b["verbatim"] or b["gui_steps"] or b["whiteboards"]):
+                continue
+            stations.append(
+                _build_station_from_bucket(
+                    video_name,
+                    stem,
+                    float(ch.get("start_sec", 0.0)),
+                    float(ch.get("end_sec", 0.0)),
+                    b,
+                    len(stations) + 1,
+                    chapter=ch,
+                )
+            )
+        if stations:
+            return stations
+
     all_ts = (
         [float(s.get("start_sec", 0.0)) for s in transcripts]
         + [float(g.get("timestamp_sec", 0.0)) for g in gui_steps]
@@ -349,78 +684,13 @@ def _chunk_video_events(
         idx = min(num_chunks - 1, int(float(wb.get("timestamp_sec", 0.0)) // window_sec))
         buckets[idx]["whiteboards"].append(wb)
 
-    stations: list[dict[str, Any]] = []
-    stem = re.sub(r"\.[^.]+$", "", video_name)
+    stations = []
     for idx, b in enumerate(buckets):
         if not (b["verbatim"] or b["gui_steps"] or b["whiteboards"]):
             continue
         start_t = idx * window_sec
-        end_t = (idx + 1) * window_sec
-        span_label = f"{_format_ts(start_t)}-{_format_ts(min(end_t, max_ts or end_t))}"
-
-        lead_wb = b["whiteboards"][0] if b["whiteboards"] else None
-        lead_gui = b["gui_steps"][0] if b["gui_steps"] else None
-        lead_quote = b["verbatim"][0]["text"] if b["verbatim"] else ""
-        events = [*b["gui_steps"], *b["whiteboards"]]
-
-        topic = (
-            (lead_gui.get("action_title") if lead_gui else None)
-            or (lead_wb.get("action_title") if lead_wb else None)
-            or (lead_wb.get("topic") if lead_wb else None)
-            or (lead_gui.get("app_name") if lead_gui else None)
-            or f"{stem} ({span_label})"
-        )
-        bigidea = (
-            (lead_gui.get("summary") if lead_gui else None)
-            or (lead_wb.get("summary") if lead_wb else None)
-            or (lead_wb.get("transcription") if lead_wb else None)
-            or (lead_gui.get("instructions") if lead_gui else None)
-            or lead_quote
-            or f"Walkthrough and lecture notes from {stem} during {span_label}."
-        )
-        term = (
-            (lead_wb.get("key_concept") if lead_wb else None)
-            or (lead_gui.get("key_concept") if lead_gui else None)
-            or (lead_wb.get("topic") if lead_wb else None)
-            or topic
-        )
-        term_desc = (
-            (lead_wb.get("summary") if lead_wb else None)
-            or (lead_gui.get("summary") if lead_gui else None)
-            or (lead_gui.get("instructions") if lead_gui else None)
-            or (lead_wb.get("transcription") if lead_wb else None)
-            or lead_quote
-            or f"Concepts and visual actions demonstrated during {span_label}."
-        )
-        example = (
-            f"{lead_gui.get('app_name', 'App')}: {lead_gui.get('instructions', '')}"
-            if lead_gui
-            else (lead_wb.get("transcription", "") if lead_wb else lead_quote)
-        )
-        traps = [str(ev["trap"]).strip() for ev in events if str(ev.get("trap") or "").strip()]
-        best_check = next((ev.get("check") for ev in events if isinstance(ev.get("check"), dict)), None)
-        short_cand = (
-            (lead_gui.get("key_concept") if lead_gui else None)
-            or (lead_wb.get("key_concept") if lead_wb else None)
-            or (lead_gui.get("action_title") if lead_gui else None)
-            or (lead_wb.get("topic") if lead_wb else None)
-        )
-        short = _short_label(short_cand, f"Part {len(stations) + 1} · {_format_ts(start_t)}")
-
-        stations.append({
-            "short": short,
-            "title": str(topic)[:90],
-            "bigidea": str(bigidea),
-            "term": str(term)[:80],
-            "term_desc": str(term_desc),
-            "example": str(example or f"Inspect the walkthrough steps for {topic}."),
-            "traps": traps,
-            "check": best_check,
-            "slides": [],
-            "gui_steps": b["gui_steps"],
-            "whiteboards": b["whiteboards"],
-            "verbatim": b["verbatim"],
-        })
+        end_t = min((idx + 1) * window_sec, max_ts or (idx + 1) * window_sec)
+        stations.append(_build_station_from_bucket(video_name, stem, start_t, end_t, b, len(stations) + 1))
     return stations
 
 
@@ -431,6 +701,7 @@ def build_course_bundle(
     transcript_segments: list[dict[str, Any]],
     gui_steps: list[dict[str, Any]],
     whiteboards: list[dict[str, Any]],
+    course_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble extracted artifacts into a Metro-ready multi-module bundle."""
     modules: list[dict[str, Any]] = []
@@ -467,6 +738,12 @@ def build_course_bundle(
         if v:
             seen_videos.setdefault(v, None)
     videos = list(seen_videos.keys())
+    ctx_videos = (course_context or {}).get("videos") if isinstance(course_context, dict) else {}
+
+    def _chapters_for(v_name: str) -> list[dict[str, Any]] | None:
+        if isinstance(ctx_videos, dict) and isinstance(ctx_videos.get(v_name), dict):
+            return ctx_videos[v_name].get("chapters")
+        return None
 
     remaining_slots = max(1, 6 - len(modules))
     if len(videos) <= remaining_slots:
@@ -474,7 +751,7 @@ def build_course_bundle(
             v_segs = [s for s in transcript_segments if s.get("source_video") == v_name]
             v_gui = [g for g in gui_steps if g.get("source_video") == v_name]
             v_wb = [w for w in whiteboards if w.get("source_video") == v_name]
-            stations = _chunk_video_events(v_name, v_segs, v_gui, v_wb, max_stations=7)
+            stations = _chunk_video_events(v_name, v_segs, v_gui, v_wb, max_stations=7, chapters=_chapters_for(v_name))
             if stations:
                 label = re.sub(r"\.[^.]+$", "", v_name)
                 modules.append({"name": label[:32], "stations": stations})
@@ -488,14 +765,16 @@ def build_course_bundle(
                 v_segs = [s for s in transcript_segments if s.get("source_video") == v_name]
                 v_gui = [g for g in gui_steps if g.get("source_video") == v_name]
                 v_wb = [w for w in whiteboards if w.get("source_video") == v_name]
-                batch_stations.extend(_chunk_video_events(v_name, v_segs, v_gui, v_wb, max_stations=per_video_cap))
+                batch_stations.extend(
+                    _chunk_video_events(v_name, v_segs, v_gui, v_wb, max_stations=per_video_cap, chapters=_chapters_for(v_name))
+                )
             if batch_stations:
                 first_stem = re.sub(r"\.[^.]+$", "", batch[0])[:14]
                 last_stem = re.sub(r"\.[^.]+$", "", batch[-1])[:14]
                 mod_name = first_stem if len(batch) == 1 else f"{first_stem}..{last_stem}"
                 modules.append({"name": mod_name[:32], "stations": batch_stations[:7]})
 
-    return {
+    bundle: dict[str, Any] = {
         "course_title": course_title,
         "course_slug": course_slug,
         "modules": modules,
@@ -504,3 +783,9 @@ def build_course_bundle(
         "gui_steps": gui_steps,
         "whiteboards": whiteboards,
     }
+    if isinstance(course_context, dict):
+        envs = course_context.get("environments") or []
+        files = course_context.get("files_and_syntax") or []
+        if envs or files:
+            bundle["course_reference"] = {"environments": envs, "files_and_syntax": files}
+    return bundle

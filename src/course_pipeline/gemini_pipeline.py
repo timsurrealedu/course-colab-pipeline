@@ -15,10 +15,18 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from course_pipeline.bundle_builder import build_course_bundle, build_vlm_keyframe_prompt, parse_vlm_response
+from course_pipeline.bundle_builder import (
+    build_course_bundle,
+    build_transcript_window,
+    build_vlm_keyframe_prompt,
+    find_chapter_context,
+    parse_vlm_response,
+    vlm_records_to_events,
+)
 from course_pipeline.metro_export import export_to_metro_guide
 from course_pipeline.pptx_extract import extract_pptx_text, render_pptx_to_pngs
 from course_pipeline.qa_index import build_course_index
+from course_pipeline.synthesizer import build_course_context, synthesize_bundle
 from course_pipeline.video_frames import Keyframe, extract_unique_keyframes
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
@@ -141,9 +149,17 @@ def _analyze_keyframe_gemini(
     nearby_text: str,
     key: str,
     model: str = "gemini-2.5-flash",
+    chapter_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     has_prev = bool(kf.prev_image_path and Path(kf.prev_image_path).is_file())
-    prompt = build_vlm_keyframe_prompt(nearby_text, has_prev=has_prev, compact=False)
+    prompt = build_vlm_keyframe_prompt(
+        nearby_text,
+        has_prev=has_prev,
+        compact=False,
+        source_video=kf.source_video,
+        timestamp_sec=kf.timestamp_sec,
+        chapter_context=chapter_context,
+    )
 
     parts: list[dict[str, Any]] = []
     if has_prev and kf.prev_image_path:
@@ -198,6 +214,7 @@ def run_course_gemini(
     max_keyframes_per_video: int = 25,
     model: str = "gemini-2.5-flash",
     api_key: str | None = None,
+    synth_backend: str = "gemini",
 ) -> dict[str, Any]:
     """Process all PPTX and MP4 files recursively using local keyframes + Gemini multimodal API."""
     key = _api_key(api_key)
@@ -256,6 +273,15 @@ def run_course_gemini(
             kf_cache.write_text(json.dumps([asdict(k) for k in kfs], ensure_ascii=False, indent=2), encoding="utf-8")
         all_keyframes.extend(kfs)
 
+    course_context = build_course_context(
+        transcript_segments,
+        slides=slides_data,
+        backend=synth_backend,
+        model=model,
+        api_key=key,
+        cache_path=cache / "course_context.json",
+    )
+
     selected_kfs = _select_keyframes_budget(all_keyframes, max_keyframes_per_video)
     vlm_cache = cache / "vlm_results.jsonl"
     done_by_path: dict[str, dict[str, Any]] = {}
@@ -265,17 +291,19 @@ def run_course_gemini(
                 rec = json.loads(line)
                 done_by_path[rec["image_path"]] = rec
 
-    pending = [kf for kf in selected_kfs if kf.image_path not in done_by_path]
+    pending = [
+        kf
+        for kf in selected_kfs
+        if kf.image_path not in done_by_path
+        and not (find_chapter_context(course_context, kf.source_video, kf.timestamp_sec) or {}).get("skip_vlm")
+    ]
     if pending:
         print(f"Analyzing {len(pending)} keyframes via {model}...", flush=True)
         with vlm_cache.open("a", encoding="utf-8") as fh:
             for idx, kf in enumerate(pending, start=1):
-                nearby_text = " ".join(
-                    s["text"]
-                    for s in transcript_segments
-                    if s["source_video"] == kf.source_video and abs(s["start_sec"] - kf.timestamp_sec) <= 20
-                )
-                parsed = _analyze_keyframe_gemini(kf, nearby_text, key, model=model)
+                ch_ctx = find_chapter_context(course_context, kf.source_video, kf.timestamp_sec)
+                nearby_text = build_transcript_window(transcript_segments, kf.source_video, kf.timestamp_sec)
+                parsed = _analyze_keyframe_gemini(kf, nearby_text, key, model=model, chapter_context=ch_ctx)
                 rec = {
                     "source_video": kf.source_video,
                     "timestamp_sec": kf.timestamp_sec,
@@ -288,43 +316,8 @@ def run_course_gemini(
                 if idx % 10 == 0 or idx == len(pending):
                     print(f"  VLM progress: {idx}/{len(pending)}", flush=True)
 
-    gui_steps, whiteboards = [], []
-    for kf in selected_kfs:
-        rec = done_by_path.get(kf.image_path)
-        if not rec:
-            continue
-        kind = rec.get("kind", "OTHER")
-        if kind == "GUI_DEMO":
-            gui_steps.append({
-                "source_video": rec["source_video"],
-                "timestamp_sec": rec["timestamp_sec"],
-                "app_name": rec.get("app_or_topic") or "Classroom App",
-                "action_title": rec.get("action_title") or "",
-                "instructions": rec.get("details") or rec.get("summary") or "",
-                "summary": rec.get("summary") or "",
-                "key_concept": rec.get("key_concept") or "",
-                "cmd": rec.get("cmd") or "",
-                "trap": rec.get("trap") or "",
-                "marks": rec.get("marks") or [],
-                "hotspot": rec.get("hotspot"),
-                "check": rec.get("check"),
-                "image_path": rec["image_path"],
-            })
-        elif kind in ("WHITEBOARD", "SLIDE_ANNOTATED"):
-            whiteboards.append({
-                "source_video": rec["source_video"],
-                "timestamp_sec": rec["timestamp_sec"],
-                "topic": rec.get("app_or_topic") or ("Annotated Slide" if kind == "SLIDE_ANNOTATED" else "Whiteboard"),
-                "action_title": rec.get("action_title") or "",
-                "transcription": rec.get("details") or rec.get("summary") or "",
-                "summary": rec.get("summary") or "",
-                "key_concept": rec.get("key_concept") or "",
-                "trap": rec.get("trap") or "",
-                "marks": rec.get("marks") or [],
-                "hotspot": rec.get("hotspot"),
-                "check": rec.get("check"),
-                "image_path": rec["image_path"],
-            })
+    ordered_recs = [done_by_path[kf.image_path] for kf in selected_kfs if kf.image_path in done_by_path]
+    gui_steps, whiteboards = vlm_records_to_events(ordered_recs)
 
     bundle = build_course_bundle(
         course_title=course_title,
@@ -333,6 +326,14 @@ def run_course_gemini(
         transcript_segments=transcript_segments,
         gui_steps=gui_steps,
         whiteboards=whiteboards,
+        course_context=course_context,
+    )
+    bundle = synthesize_bundle(
+        bundle,
+        course_context,
+        backend=synth_backend,
+        model=model,
+        api_key=key,
     )
     bundle_path = out / "course_bundle.json"
     db_path = out / "course_kb.sqlite"
@@ -362,6 +363,7 @@ def main() -> int:
     parser.add_argument("--slug", required=True, help="Course slug (e.g. comphys-lab)")
     parser.add_argument("--max-kf-per-video", type=int, default=25, help="Max keyframes sent to VLM per video")
     parser.add_argument("--model", default="gemini-2.5-flash", help="Gemini model ID")
+    parser.add_argument("--synth-backend", choices=["gemini", "auto", "none"], default="gemini")
     args = parser.parse_args()
 
     result = run_course_gemini(
@@ -371,6 +373,7 @@ def main() -> int:
         course_slug=args.slug,
         max_keyframes_per_video=args.max_kf_per_video,
         model=args.model,
+        synth_backend=args.synth_backend,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0

@@ -186,6 +186,53 @@ class TestMultimodalPipeline(unittest.TestCase):
         self.assertIn("sync_public_folder", joined_src)
         self.assertIn("gdown", joined_src)
 
+    def test_every_lab_video_topic_identifies_source_session(self) -> None:
+        """Even when >6 lab videos are batched into fewer modules, each topic identifies its exact session video."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            img_path = tmp / "gui.png"
+            cv2.imwrite(str(img_path), np.zeros((120, 160, 3), dtype=np.uint8))
+
+            gui_steps = []
+            transcripts = []
+            for idx in range(1, 9):  # 8 session videos -> forces batching across 6 modules
+                vname = f"Lab_Session_{idx:02d}.mp4"
+                transcripts.append({
+                    "source_video": vname,
+                    "start_sec": 10.0,
+                    "end_sec": 25.0,
+                    "text": f"Session {idx} explanation.",
+                })
+                gui_steps.append({
+                    "source_video": vname,
+                    "timestamp_sec": 12.0,
+                    "app_name": "PPE",
+                    "action_title": f"Run circuit {idx}",
+                    "instructions": f"Inspect circuit {idx}.",
+                    "summary": f"Runs circuit {idx}.",
+                    "key_concept": f"Circuit {idx}",
+                    "marks": [{"kind": "box", "label": "Run", "x": 100, "y": 100, "w": 200, "h": 100, "role": "c"}],
+                    "image_path": str(img_path),
+                })
+
+            bundle = build_course_bundle("ComPhys Lab", "comphys-lab", [], transcripts, gui_steps, [])
+            stations = [s for m in bundle["modules"] for s in m["stations"]]
+            self.assertEqual(len(stations), 8)
+            for idx, stn in enumerate(stations, start=1):
+                self.assertEqual(stn["source_video"], f"Lab_Session_{idx:02d}.mp4")
+                self.assertEqual(stn["session_label"], f"Lab_Session_{idx:02d}")
+
+            guide_dir = export_to_metro_guide(bundle, tmp / "comphys-lab")
+            content_html = (guide_dir / "content.html").read_text(encoding="utf-8")
+            quiz_items = json.loads((guide_dir / "quiz.json").read_text(encoding="utf-8"))
+            flash_items = json.loads((guide_dir / "flash.json").read_text(encoding="utf-8"))
+
+            for idx in range(1, 9):
+                self.assertIn(f'data-tag="Lab_Session_{idx:02d}"', content_html)
+                self.assertIn(f"<b>Session video:</b> <code>Lab_Session_{idx:02d}.mp4</code>", content_html)
+            self.assertEqual([q["src"] for q in quiz_items], [f"Lab_Session_{i:02d}" for i in range(1, 9)])
+            self.assertTrue(all(f"Lab_Session_{i:02d}" in flash_items[i - 1]["f"] for i in range(1, 9)))
+
 
 if __name__ == "__main__":
     unittest.main()

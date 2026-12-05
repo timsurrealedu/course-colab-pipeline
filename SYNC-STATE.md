@@ -2,7 +2,7 @@
 
 - **Repo / Remote:** `https://github.com/timsurrealedu/course-colab-pipeline` (`git@github.com:timsurrealedu/course-colab-pipeline.git`)
 - **Primary OS:** `Either`
-- **Last Edited On:** `Arch` (`2026-12-05 01:32`)
+- **Last Edited On:** `Arch` (`2026-12-05 11:15`)
 - **Branch:** `main`
-- **Git Status:** `pushed` to `origin/main` (Added Colab Cell 2 `# @param` form fields for `DRIVE_BASE`, `COURSE`, `STREAM_KIND`, `SOURCE_LINK`, `SCAN_STREAM_ONLY` with `gdown`/Drive API pull into `<course>/{classvids,labvids}`, updated `task_entry.py colab-link` + `SKILL.md`, and 15/15 passing unit tests)
-- **Next / Notes:** `Ready for mobile Colab link-pull + GPU runs and Gemini App Tasks Mobile Mode 1-3.`
+- **Git Status:** `pushed` (Transcript-first 3-pass pipeline + `Qwen/Qwen3-VL-8B-Instruct` + chunked `local_qwen` Pass 0/2 + `colab_runner --local-out`; 23/23 unit tests passing)
+- **Next / Notes:** `Running headless Colab L4 on Computational Physics Lab (comphys-lab).`
