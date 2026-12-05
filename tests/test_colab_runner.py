@@ -16,6 +16,7 @@ class TestColabRunner(unittest.TestCase):
             course_slug="comphys-lab",
             drive_folder_url="https://drive.google.com/drive/folders/1qpfoBVcYqWyrfX0HSCC27mf1gkK_Fkoh",
             drive_output_folder_id="1abcXYZ",
+            skip_drive_upload=True,
         )
         ast.parse(src)
         self.assertIn("1qpfoBVcYqWyrfX0HSCC27mf1gkK_Fkoh", src)

@@ -72,7 +72,7 @@ def render_colab_job_script(
 from dataclasses import asdict
 from pathlib import Path
 
-CFG = {json.dumps(cfg, indent=2)}
+CFG = json.loads({json.dumps(json.dumps(cfg))})
 
 def run(cmd, env=None, timeout=None):
     merged_env = {{**os.environ, **(env or {{}})}}
