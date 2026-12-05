@@ -11,14 +11,17 @@ import cv2
 import numpy as np
 
 from course_pipeline.bundle_builder import (
+    _sanitize_cmd,
     build_course_bundle,
     build_transcript_window,
     build_vlm_keyframe_prompt,
     find_chapter_context,
+    normalize_marks,
     parse_vlm_response,
+    transpose_cached_marks,
     vlm_records_to_events,
 )
-from course_pipeline.metro_export import export_to_metro_guide
+from course_pipeline.metro_export import _compute_auto_zoom, export_to_metro_guide
 from course_pipeline.synthesizer import build_course_context, synthesize_bundle
 from course_pipeline.task_entry import main as task_main
 
@@ -315,6 +318,88 @@ class TestVideoUnderstanding(unittest.TestCase):
         self.assertEqual(out["modules"][0]["stations"][0]["title"], "Synth m0_s0")
         self.assertEqual(out["modules"][1]["stations"][0]["title"], "Synth m1_s0")
         self.assertEqual(out["modules"][0]["stations"][0]["gui_steps"][0]["marks"][0]["x"], 50.0)
+
+    def test_xyxy_box_order_and_transpose_cached_marks(self) -> None:
+        raw = json.dumps({
+            "kind": "TERMINAL",
+            "app_or_topic": "Anaconda Prompt",
+            "observed_change": "Lists conda environments.",
+            "ocr_cmd_or_values": "conda info --env",
+            "marks": [
+                {"kind": "type", "label": "cmd", "box_2d": [154, 62, 546, 112], "value": "conda info --env"},
+                {"kind": "click", "label": "Click terminal", "box_2d": [100, 100, 200, 200]},
+            ],
+        })
+        parsed = parse_vlm_response(raw, box_order="xyxy")
+        # TERMINAL drops click marks; type mark has wide w=392, h=50 (not tall w=50, h=392)
+        self.assertEqual(len(parsed["marks"]), 1)
+        m = parsed["marks"][0]
+        self.assertEqual((m["x"], m["y"], m["w"], m["h"]), (154.0, 62.0, 392.0, 50.0))
+
+        # Verify transpose_cached_marks fixes an old yxyx-parsed Qwen3-VL cache record
+        old_rec = {
+            "kind": "GUI_INSPECTION",
+            "marks": [{"kind": "circle", "label": "item", "x": 188.5, "y": 284.5, "r": 48.5}],
+            "hotspot": {"q": "Click", "target": [100.0, 200.0, 50.0, 300.0], "ok": "ok", "hint": "h"},
+        }
+        fixed = transpose_cached_marks(old_rec)
+        self.assertEqual(fixed["marks"][0]["x"], 284.5)
+        self.assertEqual(fixed["marks"][0]["y"], 188.5)
+        self.assertEqual(fixed["marks"][0]["r"], 36.0)
+        self.assertEqual(fixed["hotspot"]["target"], [200.0, 100.0, 300.0, 50.0])
+
+    def test_truncated_json_salvage_and_cmd_sanitizer(self) -> None:
+        truncated = (
+            '```json\n{\n  "kind": "GUI_INSPECTION",\n  "app_or_topic": "File Explorer",\n'
+            '  "observed_change": "File Explorer shows requirements.txt.",\n'
+            '  "ocr_cmd_or_values": "certifi==2019.6.16\\ncycler==0.10.0\\ndjango==2.2.1'
+        )
+        parsed = parse_vlm_response(truncated)
+        self.assertEqual(parsed["kind"], "GUI_INSPECTION")
+        self.assertEqual(parsed["observed_change"], "File Explorer shows requirements.txt.")
+        self.assertNotIn("```json", parsed["details"])
+        self.assertNotEqual(parsed["summary"], "{")
+        self.assertEqual(parsed["cmd"], "")
+
+        self.assertEqual(_sanitize_cmd("certifi==2019.6.16\ncycler==0.10.0", "GUI_INSPECTION"), "")
+        self.assertEqual(_sanitize_cmd("a. Open MS Excel\nb. Rules: ComponentType", "SLIDE"), "")
+        self.assertEqual(
+            _sanitize_cmd("(base) C:\\Users\\GeoAI-4>conda activate ppe_python", "TERMINAL"),
+            "conda activate ppe_python",
+        )
+
+    def test_metro_export_caps_steps_fixes_word_boundary_and_softer_zoom(self) -> None:
+        zoom = _compute_auto_zoom([{"kind": "click", "x": 300.0, "y": 200.0}])
+        self.assertIsNotNone(zoom)
+        self.assertGreaterEqual(zoom[2], 540)
+        self.assertGreaterEqual(zoom[3], 380)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            img = tmp / "f.png"
+            cv2.imwrite(str(img), np.zeros((120, 160, 3), dtype=np.uint8))
+            gui_steps = [
+                {
+                    "source_video": "lab1.mp4",
+                    "timestamp_sec": float(i * 10),
+                    "kind": "GUI_ACTION",
+                    "app_name": "File Explorer",
+                    "observed_change": f"The requirements.txt file is now selected and its contents are displayed in step {i}.",
+                    "instructions": f"The requirements.txt file is now selected and its contents are displayed in step {i}.",
+                    "summary": f"Step {i}",
+                    "marks": [{"kind": "box", "label": "Row", "x": 100.0, "y": 100.0, "w": 200.0, "h": 40.0}] if i % 5 == 0 else [],
+                    "image_path": str(img),
+                }
+                for i in range(40)
+            ]
+            bundle = build_course_bundle("ComPhys", "comphys", [], [], gui_steps, [])
+            guide_dir = export_to_metro_guide(bundle, tmp / "comphys")
+            vis_txt = (guide_dir / "visuals.js").read_text(encoding="utf-8")
+            spec = json.loads(vis_txt.split("Kit.gui(\"k-1-1\", ", 1)[1].rsplit(");", 1)[0])
+            self.assertLessEqual(len(spec["steps"]), 14)
+            # No mid-word truncation like "are display"
+            for st in spec["steps"]:
+                self.assertNotIn("are display\"", st["t"])
 
 
 if __name__ == "__main__":

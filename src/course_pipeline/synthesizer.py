@@ -331,29 +331,40 @@ def synthesize_bundle(
             sid = f"m{m_idx}_s{s_idx}"
             station_map[sid] = stn
 
-            ev_req: dict[str, Any] = {}
+            all_ev_items: list[tuple[str, dict[str, Any]]] = []
             for i, g in enumerate(stn.get("gui_steps") or []):
                 ev_id = f"{sid}_g{i}"
                 event_map[ev_id] = g
-                ev_req[ev_id] = {
-                    "t": g.get("timestamp_sec"),
-                    "kind": g.get("kind") or "GUI_DEMO",
-                    "app": g.get("app_name") or "",
-                    "obs": g.get("observed_change") or g.get("instructions") or "",
-                    "cmd": g.get("cmd") or "",
-                    "local": bool(g.get("is_presenter_local", False)),
-                    "mark_labels": [str(m.get("label") or "") for m in (g.get("marks") or [])],
-                }
+                all_ev_items.append((
+                    ev_id,
+                    {
+                        "t": g.get("timestamp_sec"),
+                        "kind": g.get("kind") or "GUI_DEMO",
+                        "app": g.get("app_name") or "",
+                        "obs": str(g.get("observed_change") or g.get("instructions") or "")[:160],
+                        "cmd": str(g.get("cmd") or "")[:100],
+                        "local": bool(g.get("is_presenter_local", False)),
+                        "mark_labels": [str(m.get("label") or "") for m in (g.get("marks") or [])],
+                    },
+                ))
             for i, w in enumerate(stn.get("whiteboards") or []):
                 ev_id = f"{sid}_w{i}"
                 event_map[ev_id] = w
-                ev_req[ev_id] = {
-                    "t": w.get("timestamp_sec"),
-                    "kind": w.get("kind") or "WHITEBOARD",
-                    "topic": w.get("topic") or "",
-                    "obs": w.get("observed_change") or w.get("transcription") or "",
-                    "mark_labels": [str(m.get("label") or "") for m in (w.get("marks") or [])],
-                }
+                all_ev_items.append((
+                    ev_id,
+                    {
+                        "t": w.get("timestamp_sec"),
+                        "kind": w.get("kind") or "WHITEBOARD",
+                        "topic": w.get("topic") or "",
+                        "obs": str(w.get("observed_change") or w.get("transcription") or "")[:160],
+                        "mark_labels": [str(m.get("label") or "") for m in (w.get("marks") or [])],
+                    },
+                ))
+            if len(all_ev_items) > 12:
+                # Cap Pass 2 payload to 12 representative events so local_qwen never overflows max_new_tokens
+                step_idx = [round(k * (len(all_ev_items) - 1) / 11) for k in range(12)]
+                all_ev_items = [all_ev_items[idx] for idx in sorted(set(step_idx))]
+            ev_req = dict(all_ev_items)
 
             transcript_excerpt = " ".join(
                 str(seg.get("text") or "").strip() for seg in (stn.get("verbatim") or [])[:25]

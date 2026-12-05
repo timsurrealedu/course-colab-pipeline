@@ -266,7 +266,7 @@ if keyframes:
         txt = processor.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True)
         inp = processor(text=[txt], padding=True, return_tensors="pt").to("cuda")
         with torch.inference_mode():
-            out_ids = vlm.generate(**inp, max_new_tokens=max_toks)
+            out_ids = vlm.generate(**inp, max_new_tokens=max_toks, repetition_penalty=1.15)
         ans = processor.batch_decode(out_ids[:, inp.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
         del inp, out_ids
         if torch.cuda.is_available():
@@ -295,6 +295,7 @@ if keyframes:
             source_video=kf.source_video,
             timestamp_sec=kf.timestamp_sec,
             chapter_context=ch_ctx,
+            box_order="xyxy",
         )
         content = ([{{"type": "image", "image": kf.prev_image_path}}] if has_prev else []) + [{{"type": "image", "image": kf.image_path}}, {{"type": "text", "text": prompt}}]
         messages = [{{"role": "user", "content": content}}]
@@ -302,10 +303,10 @@ if keyframes:
         img_in, vid_in = process_vision_info(messages)
         inputs = processor(text=[text], images=img_in, videos=vid_in, padding=True, return_tensors="pt").to("cuda")
         with torch.inference_mode():
-            out_ids = vlm.generate(**inputs, max_new_tokens=max_new_toks)
+            out_ids = vlm.generate(**inputs, max_new_tokens=max_new_toks, repetition_penalty=1.15)
         answer = processor.batch_decode(out_ids[:, inputs.input_ids.shape[1]:], skip_special_tokens=True)[0].strip()
         del inputs, out_ids
-        parsed = parse_vlm_response(answer)
+        parsed = parse_vlm_response(answer, box_order="xyxy")
         vlm_records.append({{"source_video": kf.source_video, "timestamp_sec": kf.timestamp_sec, "image_path": kf.image_path, **parsed}})
         if idx % 10 == 0 or idx == len(keyframes):
             print(f"  VLM progress: {{idx}}/{{len(keyframes)}}", flush=True)

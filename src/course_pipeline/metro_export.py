@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from course_pipeline.bundle_builder import normalize_check, normalize_hotspot, normalize_marks
+from course_pipeline.bundle_builder import _sanitize_cmd, normalize_check, normalize_hotspot, normalize_marks
 
 LINE_PALETTE = ["#1b79cd", "#cf450e", "#29823b", "#7048e8", "#a61e4d", "#b35c00"]
 
@@ -23,6 +23,59 @@ def _short_sentence(text: str, max_words: int = 28) -> str:
     if len(words) <= max_words:
         return " ".join(words)
     return " ".join(words[:max_words]) + "..."
+
+
+def _trim_words(text: str, max_chars: int) -> str:
+    txt = re.sub(r"\s+", " ", str(text or "").strip())
+    if len(txt) <= max_chars:
+        return txt
+    cut = txt[: max(1, max_chars - 1)].rsplit(" ", 1)[0].strip()
+    return ((cut or txt[: max(1, max_chars - 1)]).rstrip(" ,;:-")) + "…"
+
+
+def _curate_visual_events(
+    visual_events: list[tuple[str, dict[str, Any]]],
+    max_steps: int = 14,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Filter broken JSON/empty events and select up to max_steps representative chronological frames."""
+    clean: list[tuple[str, dict[str, Any]]] = []
+    for ev_mode, ev in visual_events:
+        raw_txt = str(
+            ev.get("instructions")
+            or ev.get("transcription")
+            or ev.get("observed_change")
+            or ev.get("summary")
+            or ""
+        ).strip()
+        if not raw_txt or "```json" in raw_txt or raw_txt.startswith("{"):
+            continue
+        clean.append((ev_mode, ev))
+
+    if len(clean) <= max_steps:
+        return clean
+
+    # Always include evenly spaced anchors, then fill remaining budget with highest-signal steps
+    anchor_step = (len(clean) - 1) / max(1, max_steps // 2 - 1)
+    chosen = {round(i * anchor_step) for i in range(max_steps // 2)}
+    scored: list[tuple[int, int]] = []
+    prev_sig = ("", "")
+    for idx, (_mode, ev) in enumerate(clean):
+        sig = (str(ev.get("kind") or ""), str(ev.get("app_name") or ev.get("topic") or ""))
+        score = 0
+        if ev.get("marks"):
+            score += 3
+        if _sanitize_cmd(str(ev.get("cmd") or ""), str(ev.get("kind") or "")):
+            score += 2
+        if sig != prev_sig:
+            score += 2
+        prev_sig = sig
+        scored.append((score, idx))
+
+    for _score, idx in sorted(scored, key=lambda x: (-x[0], x[1])):
+        if len(chosen) >= max_steps:
+            break
+        chosen.add(idx)
+    return [clean[i] for i in sorted(chosen)]
 
 
 def _strip_video_ext(name: str) -> str:
@@ -143,12 +196,13 @@ def _compute_auto_zoom(marks: list[dict[str, Any]]) -> list[int] | None:
     span_w, span_h = max_x - min_x, max_y - min_y
     if span_w >= 680 or span_h >= 680:
         return None
-    pad_x = max(60.0, span_w * 0.18)
-    pad_y = max(55.0, span_h * 0.18)
+    pad_x = max(70.0, span_w * 0.20)
+    pad_y_top = max(95.0, span_h * 0.28)
+    pad_y_bot = max(60.0, span_h * 0.18)
     zx = max(0.0, min_x - pad_x)
-    zy = max(0.0, min_y - pad_y)
-    zw = min(1000.0 - zx, max(340.0, (max_x + pad_x) - zx))
-    zh = min(1000.0 - zy, max(260.0, (max_y + pad_y) - zy))
+    zy = max(0.0, min_y - pad_y_top)
+    zw = min(1000.0 - zx, max(540.0, (max_x + pad_x) - zx))
+    zh = min(1000.0 - zy, max(380.0, (max_y + pad_y_bot) - zy))
     zx = max(0.0, min(zx, 1000.0 - zw))
     zy = max(0.0, min(zy, 1000.0 - zh))
     return [round(zx), round(zy), round(zw), round(zh)]
@@ -256,35 +310,29 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                 ("board", w) for w in whiteboards
             ]
             visual_events.sort(key=lambda item: float(item[1].get("timestamp_sec", 0.0)))
+            curated_events = _curate_visual_events(visual_events, max_steps=14)
 
             frames_map: dict[str, dict[str, Any]] = {}
             frame_id_by_img: dict[str, str] = {}
             walk_steps: list[dict[str, Any]] = []
             has_hotspot = False
 
-            for ev_mode, ev in visual_events:
+            for ev_mode, ev in curated_events:
                 prefix = "gui" if ev_mode == "gui" else "board"
                 exported = _export_frame_asset(ev.get("image_path"), assets_dir, prefix, asset_counter, asset_cache)
                 if not exported:
                     continue
                 rel_img, img_w, img_h = exported
+                app_lbl = str(ev.get("app_name") or ev.get("topic") or ("GUI" if ev_mode == "gui" else "Whiteboard")).strip()
                 if rel_img not in frame_id_by_img:
                     fid = f"f{len(frames_map) + 1}"
                     frame_id_by_img[rel_img] = fid
-                    app_lbl = str(ev.get("app_name") or ev.get("topic") or ("GUI" if ev_mode == "gui" else "Whiteboard")).strip()
                     frames_map[fid] = {"img": rel_img, "w": img_w, "h": img_h, "app": app_lbl}
                 else:
                     fid = frame_id_by_img[rel_img]
 
-                marks = normalize_marks(ev.get("marks"))
-                step_title = str(
-                    ev.get("action_title")
-                    or ev.get("summary")
-                    or ev.get("observed_change")
-                    or ev.get("topic")
-                    or ev.get("app_name")
-                    or f"Step {len(walk_steps) + 1}"
-                ).strip()[:72]
+                ev_kind = str(ev.get("kind") or "")
+                marks = normalize_marks(ev.get("marks"), frame_kind=ev_kind)
                 raw_desc = str(
                     ev.get("instructions")
                     or ev.get("transcription")
@@ -292,18 +340,29 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                     or ev.get("summary")
                     or ""
                 ).strip()
+                if ev.get("action_title"):
+                    step_title = _trim_words(str(ev["action_title"]), 64)
+                else:
+                    first_clause = re.split(r"[.;\n]", raw_desc)[0].strip() or str(ev.get("topic") or app_lbl)
+                    if app_lbl and app_lbl.lower() not in first_clause.lower() and len(first_clause) < 36:
+                        step_title = _trim_words(f"{app_lbl}: {first_clause}", 52)
+                    else:
+                        step_title = _trim_words(first_clause, 52)
                 if ev.get("is_presenter_local") and "local" not in raw_desc.lower() and "presenter" not in raw_desc.lower():
                     raw_desc = f"{raw_desc} (presenter's local environment)".strip()
+                desc_txt = _short_sentence(raw_desc or step_title, 30)
+                if desc_txt.rstrip(".…") == step_title.rstrip(".…"):
+                    desc_txt = f"{app_lbl} — {desc_txt}" if app_lbl.lower() not in desc_txt.lower() else desc_txt
                 step_obj: dict[str, Any] = {
                     "frame": fid,
                     "t": step_title,
-                    "d": _short_sentence(raw_desc or step_title, 30),
+                    "d": desc_txt,
                     "marks": marks,
                 }
                 zoom = _compute_auto_zoom(marks)
                 if zoom:
                     step_obj["zoom"] = zoom
-                cmd_val = str(ev.get("cmd") or "").strip()
+                cmd_val = _sanitize_cmd(str(ev.get("cmd") or ""), ev_kind)
                 if cmd_val:
                     step_obj["cmd"] = cmd_val
                 hs = normalize_hotspot(ev.get("hotspot"))
@@ -374,15 +433,17 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                     f"<p>{lines_txt}</p>{notes_txt}{img_tag}"
                 )
 
-            for gui in gui_steps:
+            for gui in [ev for _, ev in curated_events if _ == "gui"]:
                 exported = _export_frame_asset(gui.get("image_path"), assets_dir, "gui", asset_counter, asset_cache)
                 img_tag = f'<p><img src="{esc(exported[0])}" alt="GUI at {gui.get("timestamp_sec", 0)}s" style="max-width:100%"></p>' if exported else ""
-                cmd_html = f"<p><code>{esc(str(gui['cmd']))}</code></p>" if str(gui.get("cmd") or "").strip() else ""
+                cmd_clean = _sanitize_cmd(str(gui.get("cmd") or ""), str(gui.get("kind") or ""))
+                cmd_html = f"<p><code>{esc(cmd_clean)}</code></p>" if cmd_clean else ""
                 src_vid = str(gui.get("source_video") or "").strip()
                 src_part = f" · {esc(src_vid)}" if src_vid else ""
+                instr = _short_sentence(str(gui.get("instructions") or gui.get("observed_change") or ""), 75)
                 depth_blocks.append(
                     f"<h4>GUI Walkthrough ({esc(str(gui.get('app_name', 'App')))}{src_part} @ {gui.get('timestamp_sec', 0)}s)</h4>"
-                    f"<p>{esc(gui.get('instructions', ''))}</p>{cmd_html}{img_tag}"
+                    f"<p>{esc(instr)}</p>{cmd_html}{img_tag}"
                 )
 
             for wb in whiteboards:
@@ -390,9 +451,10 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                 img_tag = f'<p><img src="{esc(exported[0])}" alt="Whiteboard at {wb.get("timestamp_sec", 0)}s" style="max-width:100%"></p>' if exported else ""
                 src_vid = str(wb.get("source_video") or "").strip()
                 src_part = f" · {esc(src_vid)}" if src_vid else ""
+                wb_txt = _short_sentence(str(wb.get("transcription") or wb.get("observed_change") or ""), 75)
                 depth_blocks.append(
                     f"<h4>Whiteboard ({esc(str(wb.get('topic', 'Drawing')))}{src_part} @ {wb.get('timestamp_sec', 0)}s)</h4>"
-                    f"<p>{esc(wb.get('transcription', ''))}</p>{img_tag}"
+                    f"<p>{esc(wb_txt)}</p>{img_tag}"
                 )
 
             if verbatim:

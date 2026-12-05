@@ -46,13 +46,16 @@ def _format_ts(seconds: float) -> str:
     return f"{mins:02d}:{secs:02d}"
 
 
-def _box_from_item(item: dict[str, Any]) -> tuple[float, float, float, float] | None:
-    """Extract (x, y, w, h) in 0..1000 from box_2d [ymin, xmin, ymax, xmax] or {x, y, w, h}."""
+def _box_from_item(item: dict[str, Any], box_order: str = "yxyx") -> tuple[float, float, float, float] | None:
+    """Extract (x, y, w, h) in 0..1000 from box_2d ([ymin,xmin,ymax,xmax] or [xmin,ymin,xmax,ymax]) or {x,y,w,h}."""
     b2d = item.get("box_2d")
     if isinstance(b2d, (list, tuple)) and len(b2d) == 4:
         nums = [_num(v) for v in b2d]
         if all(v is not None for v in nums):
-            y1, x1, y2, x2 = nums  # type: ignore[misc]
+            if box_order == "xyxy":
+                x1, y1, x2, y2 = nums  # type: ignore[misc]
+            else:
+                y1, x1, y2, x2 = nums  # type: ignore[misc]
             xmin, xmax = sorted((x1, x2))
             ymin, ymax = sorted((y1, y2))
             return xmin, ymin, xmax - xmin, ymax - ymin
@@ -76,18 +79,27 @@ def _clamp_rect(x: float, y: float, w: float, h: float) -> tuple[float, float, f
     return round(x1, 1), round(y1, 1), round(cw, 1), round(ch, 1)
 
 
-def normalize_marks(raw_marks: Any, max_marks: int = 4) -> list[dict[str, Any]]:
+def normalize_marks(
+    raw_marks: Any,
+    max_marks: int = 4,
+    *,
+    box_order: str = "yxyx",
+    frame_kind: str = "",
+) -> list[dict[str, Any]]:
     """Normalize Gemini/Qwen 0..1000 marks into safe walkthrough.js overlay objects."""
     if not isinstance(raw_marks, list):
         return []
     out: list[dict[str, Any]] = []
     next_n = 1
+    fk = frame_kind.upper().strip()
     for raw in raw_marks[:max_marks]:
         if not isinstance(raw, dict):
             continue
         kind = str(raw.get("kind") or "box").lower().strip()
         if kind not in VALID_MARK_KINDS:
             kind = "box"
+        if fk == "TERMINAL" and kind == "click":
+            continue
         label = str(raw.get("label") or "").strip()[:64]
         role = str(raw.get("role") or "").strip().lower()
         mark: dict[str, Any] = {"kind": kind}
@@ -97,7 +109,7 @@ def normalize_marks(raw_marks: Any, max_marks: int = 4) -> list[dict[str, Any]]:
             mark["role"] = role
 
         if kind in ("box", "type", "highlight"):
-            rect = _box_from_item(raw)
+            rect = _box_from_item(raw, box_order=box_order)
             if not rect:
                 continue
             clamped = _clamp_rect(*rect)
@@ -109,7 +121,7 @@ def normalize_marks(raw_marks: Any, max_marks: int = 4) -> list[dict[str, Any]]:
                 if val:
                     mark["value"] = val[:80]
         elif kind == "circle":
-            rect = _box_from_item(raw)
+            rect = _box_from_item(raw, box_order=box_order)
             if rect:
                 rx, ry, rw, rh = rect
                 cx = rx + rw / 2.0
@@ -119,15 +131,15 @@ def normalize_marks(raw_marks: Any, max_marks: int = 4) -> list[dict[str, Any]]:
                 cx_n, cy_n, r_n = _num(raw.get("x")), _num(raw.get("y")), _num(raw.get("r"))
                 if cx_n is None or cy_n is None:
                     continue
-                cx, cy, r = cx_n, cy_n, r_n if r_n is not None else 36.0
-            r = _clamp(r, 18.0, 85.0)
+                cx, cy, r = cx_n, cy_n, r_n if r_n is not None else 28.0
+            r = _clamp(r, 16.0, 36.0)
             cx = _clamp(cx, EDGE_MIN + r, EDGE_MAX - r)
             cy = _clamp(cy, EDGE_MIN + r, EDGE_MAX - r)
             mark["x"], mark["y"], mark["r"] = round(cx, 1), round(cy, 1), round(r, 1)
         elif kind == "click":
             cx_n, cy_n = _num(raw.get("x")), _num(raw.get("y"))
             if cx_n is None or cy_n is None:
-                rect = _box_from_item(raw)
+                rect = _box_from_item(raw, box_order=box_order)
                 if not rect:
                     continue
                 cx_n = rect[0] + rect[2] / 2.0
@@ -157,7 +169,7 @@ def normalize_marks(raw_marks: Any, max_marks: int = 4) -> list[dict[str, Any]]:
     return out
 
 
-def normalize_hotspot(raw_hotspot: Any) -> dict[str, Any] | None:
+def normalize_hotspot(raw_hotspot: Any, *, box_order: str = "yxyx") -> dict[str, Any] | None:
     """Normalize an interactive hotspot target into walkthrough.js format."""
     if not isinstance(raw_hotspot, dict):
         return None
@@ -171,7 +183,7 @@ def normalize_hotspot(raw_hotspot: Any) -> dict[str, Any] | None:
         if all(v is not None for v in nums):
             rect = (nums[0], nums[1], nums[2], nums[3])  # type: ignore[assignment]
     if rect is None:
-        rect = _box_from_item(raw_hotspot)
+        rect = _box_from_item(raw_hotspot, box_order=box_order)
     if rect is None:
         return None
     clamped = _clamp_rect(*rect)
@@ -282,6 +294,73 @@ def find_chapter_context(
     }
 
 
+def _sanitize_cmd(raw_cmd: str, kind: str = "") -> str:
+    """Keep runnable commands concise and reject package-list dumps or slide bullets."""
+    txt = str(raw_cmd or "").strip()
+    if not txt:
+        return ""
+    fk = kind.upper().strip()
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    # Reject requirements.txt / pip-freeze dumps (multiple lines containing ==)
+    if sum(1 for ln in lines if "==" in ln) >= 2:
+        return ""
+    # Reject slide bullets (a. Open..., b. Rules...)
+    if fk in ("SLIDE", "SLIDE_ANNOTATED", "OTHER") or any(re.match(r"^[a-d]\.\s+", ln, re.IGNORECASE) for ln in lines):
+        return ""
+
+    if fk == "TERMINAL":
+        cleaned: list[str] = []
+        for ln in lines:
+            stripped = re.sub(r"^(?:\([^)]+\)\s*)?(?:[A-Za-z]:\\[^>]*|[^$>]+)>\s*", "", ln).strip()
+            if not stripped or re.match(r"^[A-Za-z]:\\?$", stripped):
+                continue
+            cleaned.append(stripped)
+            if len(cleaned) == 2:
+                break
+        joined = "\n".join(cleaned).strip()
+        return joined if len(joined) <= 140 else joined[:140].rstrip()
+
+    if len(lines) > 1 or len(txt) > 120:
+        return ""
+    return txt
+
+
+def transpose_cached_marks(rec: dict[str, Any]) -> dict[str, Any]:
+    """Flip x<->y and w<->h on already-normalized marks and hotspot.target from xyxy->yxyx caches."""
+    out = dict(rec)
+    fk = str(out.get("kind") or "").upper().strip()
+    new_marks: list[dict[str, Any]] = []
+    for m in out.get("marks") or []:
+        if not isinstance(m, dict):
+            continue
+        mk = dict(m)
+        k = mk.get("kind")
+        if fk == "TERMINAL" and k == "click":
+            continue
+        if k in ("box", "type", "highlight") and all(key in mk for key in ("x", "y", "w", "h")):
+            mk["x"], mk["y"], mk["w"], mk["h"] = mk["y"], mk["x"], mk["h"], mk["w"]
+        elif k in ("click", "circle") and "x" in mk and "y" in mk:
+            mk["x"], mk["y"] = mk["y"], mk["x"]
+            if k == "circle" and "r" in mk:
+                mk["r"] = round(_clamp(float(mk["r"]), 16.0, 36.0), 1)
+                mk["x"] = round(_clamp(float(mk["x"]), EDGE_MIN + float(mk["r"]), EDGE_MAX - float(mk["r"])), 1)
+                mk["y"] = round(_clamp(float(mk["y"]), EDGE_MIN + float(mk["r"]), EDGE_MAX - float(mk["r"])), 1)
+        elif k == "arrow" and isinstance(mk.get("from"), list) and isinstance(mk.get("to"), list):
+            if len(mk["from"]) == 2 and len(mk["to"]) == 2:
+                mk["from"] = [mk["from"][1], mk["from"][0]]
+                mk["to"] = [mk["to"][1], mk["to"][0]]
+        new_marks.append(mk)
+    out["marks"] = new_marks
+
+    hs = out.get("hotspot")
+    if isinstance(hs, dict) and isinstance(hs.get("target"), list) and len(hs["target"]) == 4:
+        tx, ty, tw, th = hs["target"]
+        out["hotspot"] = {**hs, "target": [ty, tx, th, tw]}
+    return out
+
+
 def build_vlm_keyframe_prompt(
     nearby_text: str,
     has_prev: bool = False,
@@ -290,6 +369,7 @@ def build_vlm_keyframe_prompt(
     source_video: str = "",
     timestamp_sec: float | None = None,
     chapter_context: dict[str, Any] | None = None,
+    box_order: str = "yxyx",
 ) -> str:
     """Build the shared grounded VLM perception prompt for Gemini, Colab runner, and notebook."""
     frame_note = (
@@ -299,6 +379,7 @@ def build_vlm_keyframe_prompt(
         else ""
     )
     max_marks = 2 if compact else 4
+    box_fmt = "[xmin, ymin, xmax, ymax]" if box_order == "xyxy" else "[ymin, xmin, ymax, xmax]"
     ctx_lines: list[str] = []
     if source_video or timestamp_sec is not None:
         ts_part = f" @ {_format_ts(timestamp_sec)}" if timestamp_sec is not None else ""
@@ -328,7 +409,7 @@ def build_vlm_keyframe_prompt(
 
     include_hotspot = (not compact) and (ch_mode is None or ch_mode == "student_workflow")
     hotspot_line = (
-        '  "hotspot": {"q": "Click where...", "box_2d": [ymin, xmin, ymax, xmax], "ok": "...", "hint": "..."} or null,\n'
+        f'  "hotspot": {{"q": "Click where...", "box_2d": {box_fmt}, "ok": "...", "hint": "..."}} or null,\n'
         if include_hotspot
         else ""
     )
@@ -340,21 +421,51 @@ def build_vlm_keyframe_prompt(
         '  "kind": "GUI_ACTION" | "GUI_INSPECTION" | "TERMINAL" | "WHITEBOARD" | "SLIDE_ANNOTATED" | "SLIDE" | "OTHER",\n'
         '  "app_or_topic": "<concise app/window name or whiteboard topic>",\n'
         '  "observed_change": "<neutral factual description of what is shown or changed; <=28 words>",\n'
-        '  "ocr_cmd_or_values": "<exact terminal command, file path, cell text, or equation visible, else empty string>",\n'
+        '  "ocr_cmd_or_values": "<single runnable terminal command or short cell/equation <=100 chars; NEVER dump full files or package lists>",\n'
         '  "is_presenter_local": false,\n'
         f'  "marks": [{{"kind": "box"|"circle"|"click"|"type"|"highlight"|"arrow", "label": "<short factual label>", '
-        '"box_2d": [ymin, xmin, ymax, xmax], "value": "<optional>", "role": "v"|"c"|"r"|"k"|"g"|"a"}}],\n'
+        f'"box_2d": {box_fmt}, "value": "<optional>", "role": "v"|"c"|"r"|"k"|"g"|"a"}}],\n'
         f"{hotspot_line}"
         "}\n"
         f"Rules: Put 0-{max_marks} tight 0..1000 marks directly on the active button, cell, text, or equation "
         "(never empty background; keep coordinates inside [12, 988]; for arrow use from:[x,y], to:[x,y]). "
+        "Prefer box/highlight for UI rows, files, cells, and terminal lines; only use click on actual clickable buttons/menus (never on a terminal window). "
         "Do NOT invent instructions to create or edit a file unless the transcript explicitly says students must create/edit it. "
         "Set is_presenter_local=true if paths/conda envs look specific to the presenter's machine.\n"
         f"Spoken context:\n{nearby_text[:1600]}"
     )
 
 
-def parse_vlm_response(raw_text: str) -> dict[str, Any]:
+def _salvage_json_fields(raw_text: str) -> dict[str, Any]:
+    """Extract string/bool fields from truncated JSON without leaking raw braces or code fences."""
+    out: dict[str, Any] = {}
+    str_keys = (
+        "kind",
+        "app_or_topic",
+        "topic",
+        "app_name",
+        "action_title",
+        "observed_change",
+        "summary",
+        "details",
+        "ocr_cmd_or_values",
+        "cmd",
+        "key_concept",
+        "trap",
+    )
+    for key in str_keys:
+        m = re.search(rf'"{key}"\s*:\s*"((?:\\.|[^"\\])*)"', raw_text, re.DOTALL)
+        if m:
+            val = m.group(1).replace('\\"', '"').replace("\\n", "\n").strip()
+            if val:
+                out[key] = val
+    m_loc = re.search(r'"is_presenter_local"\s*:\s*(true|false)', raw_text, re.IGNORECASE)
+    if m_loc:
+        out["is_presenter_local"] = m_loc.group(1).lower() == "true"
+    return out
+
+
+def parse_vlm_response(raw_text: str, *, box_order: str = "yxyx") -> dict[str, Any]:
     """Parse structured JSON (perception or legacy schema, or fallback text) from VLM output."""
     cleaned = raw_text.strip()
     fenced = re.search(r"```(?:json)?\s*(\{.*\})\s*```", cleaned, re.DOTALL)
@@ -380,7 +491,7 @@ def parse_vlm_response(raw_text: str) -> dict[str, Any]:
                 or observed
                 or summary
             ).strip()
-            cmd = str(data.get("cmd") or ocr_cmd).strip()
+            cmd = _sanitize_cmd(str(data.get("cmd") or ocr_cmd).strip(), kind)
             return {
                 "kind": kind,
                 "app_or_topic": str(data.get("app_or_topic") or data.get("topic") or data.get("app_name") or "").strip(),
@@ -393,12 +504,36 @@ def parse_vlm_response(raw_text: str) -> dict[str, Any]:
                 "key_concept": str(data.get("key_concept") or "").strip(),
                 "cmd": cmd,
                 "trap": str(data.get("trap") or "").strip(),
-                "marks": normalize_marks(data.get("marks")),
-                "hotspot": normalize_hotspot(data.get("hotspot")),
+                "marks": normalize_marks(data.get("marks"), box_order=box_order, frame_kind=kind),
+                "hotspot": normalize_hotspot(data.get("hotspot"), box_order=box_order),
                 "check": normalize_check(data.get("check")),
             }
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
+
+    salvaged = _salvage_json_fields(cleaned)
+    if salvaged:
+        raw_kind = str(salvaged.get("kind") or "OTHER").upper().strip()
+        kind = raw_kind if raw_kind in VALID_KINDS else "OTHER"
+        observed = str(salvaged.get("observed_change") or salvaged.get("summary") or "").strip()
+        details = str(salvaged.get("details") or observed).strip()
+        cmd = _sanitize_cmd(str(salvaged.get("cmd") or salvaged.get("ocr_cmd_or_values") or "").strip(), kind)
+        return {
+            "kind": kind,
+            "app_or_topic": str(salvaged.get("app_or_topic") or salvaged.get("topic") or salvaged.get("app_name") or "").strip(),
+            "action_title": str(salvaged.get("action_title") or "").strip(),
+            "observed_change": observed,
+            "ocr_cmd_or_values": cmd,
+            "is_presenter_local": bool(salvaged.get("is_presenter_local", False)),
+            "summary": str(salvaged.get("summary") or observed).strip(),
+            "details": details,
+            "key_concept": str(salvaged.get("key_concept") or "").strip(),
+            "cmd": cmd,
+            "trap": str(salvaged.get("trap") or "").strip(),
+            "marks": [],
+            "hotspot": None,
+            "check": None,
+        }
 
     fields: dict[str, str] = {}
     for ln in cleaned.splitlines():
@@ -417,12 +552,16 @@ def parse_vlm_response(raw_text: str) -> dict[str, Any]:
     else:
         kind = next((k for k in ("GUI_ACTION", "GUI_INSPECTION", "GUI_DEMO", "TERMINAL", "WHITEBOARD", "SLIDE_ANNOTATED", "SLIDE") if k in upper), "OTHER")
 
-    first_line = next((ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().startswith("```")), "")
-    observed = fields.get("observed_change") or fields.get("summary") or first_line[:160]
-    details = fields.get("details") or fields.get("observed_change") or cleaned
-    cmd = fields.get("cmd") or fields.get("ocr_cmd_or_values") or ""
+    looks_like_json = cleaned.lstrip().startswith(("```", "{"))
+    first_line = next(
+        (ln.strip() for ln in cleaned.splitlines() if ln.strip() and not ln.strip().startswith(("```", "{", "}"))),
+        "",
+    )
+    observed = fields.get("observed_change") or fields.get("summary") or ("" if looks_like_json else first_line[:160])
+    details = fields.get("details") or fields.get("observed_change") or ("" if looks_like_json else cleaned)
+    cmd = _sanitize_cmd(fields.get("cmd") or fields.get("ocr_cmd_or_values") or "", kind)
     return {
-        "kind": kind,
+        "kind": "OTHER" if (looks_like_json and not observed and not details) else kind,
         "app_or_topic": fields.get("app_or_topic") or fields.get("topic") or fields.get("app_name") or ("Classroom App" if kind in GUI_KINDS else "Whiteboard"),
         "action_title": fields.get("action_title") or "",
         "observed_change": observed,
