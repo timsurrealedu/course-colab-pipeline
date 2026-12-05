@@ -452,6 +452,7 @@ def build_vlm_keyframe_prompt(
         '  "kind": "GUI_ACTION" | "GUI_INSPECTION" | "TERMINAL" | "WHITEBOARD" | "SLIDE_ANNOTATED" | "SLIDE" | "OTHER",\n'
         '  "app_or_topic": "<concise app/window name or whiteboard topic>",\n'
         '  "observed_change": "<neutral factual description of what is shown or changed; <=28 words>",\n'
+        '  "lecturer_explanation": "<1 sentence explaining WHY based strictly on the spoken transcript at this timestamp; empty string if transcript does not explain this screen>",\n'
         '  "ocr_cmd_or_values": "<single runnable terminal command or short cell/equation <=100 chars; NEVER dump full files or package lists>",\n'
         '  "is_presenter_local": false,\n'
         f'  "marks": [{{"kind": "box"|"circle"|"click"|"type"|"highlight"|"arrow", "label": "<short factual label>", '
@@ -463,6 +464,7 @@ def build_vlm_keyframe_prompt(
         "Prefer box/highlight for UI rows, files, cells, and terminal lines; only use click on actual clickable buttons/menus (never on a terminal window). "
         "Classify remote-desktop chrome (AnyDesk/TeamViewer), Zoom/Meet overlays, Windows Start Menu, empty Desktop, or Browser New Tab as kind='OTHER'. "
         "Set app_or_topic strictly to the actual foreground window visible in Image 2 (never claim an app from the transcript is open if Image 2 still shows PowerPoint or another window), and never place marks on a webcam video overlay. "
+        "Never guess or assume an explanation — only state in lecturer_explanation what the lecturer actually says in the spoken context for this screen. "
         "Do NOT invent instructions to create or edit a file unless the transcript explicitly says students must create/edit it. "
         "Set is_presenter_local=true if paths/conda envs look specific to the presenter's machine.\n"
         f"Spoken context:\n{nearby_text[:1600]}"
@@ -531,6 +533,7 @@ def parse_vlm_response(raw_text: str, *, box_order: str = "yxyx") -> dict[str, A
                 "app_or_topic": app_lbl,
                 "action_title": str(data.get("action_title") or "").strip(),
                 "observed_change": observed or details,
+                "lecturer_explanation": str(data.get("lecturer_explanation") or "").strip(),
                 "ocr_cmd_or_values": ocr_cmd or cmd,
                 "is_presenter_local": bool(data.get("is_presenter_local", False)),
                 "summary": summary,
@@ -599,6 +602,7 @@ def parse_vlm_response(raw_text: str, *, box_order: str = "yxyx") -> dict[str, A
         "app_or_topic": fields.get("app_or_topic") or fields.get("topic") or fields.get("app_name") or ("Classroom App" if kind in GUI_KINDS else "Whiteboard"),
         "action_title": fields.get("action_title") or "",
         "observed_change": observed,
+        "lecturer_explanation": "",
         "ocr_cmd_or_values": cmd,
         "is_presenter_local": False,
         "summary": fields.get("summary") or observed,
@@ -629,6 +633,7 @@ def vlm_records_to_events(records: list[dict[str, Any]]) -> tuple[list[dict[str,
                 "app_name": rec.get("app_or_topic") or rec.get("app_name") or "Classroom App",
                 "action_title": rec.get("action_title") or "",
                 "observed_change": observed,
+                "lecturer_explanation": str(rec.get("lecturer_explanation") or "").strip(),
                 "instructions": rec.get("details") or rec.get("instructions") or observed or rec.get("summary") or "",
                 "summary": rec.get("summary") or observed,
                 "key_concept": rec.get("key_concept") or "",
@@ -648,6 +653,7 @@ def vlm_records_to_events(records: list[dict[str, Any]]) -> tuple[list[dict[str,
                 "topic": rec.get("app_or_topic") or rec.get("topic") or ("Annotated Slide" if kind == "SLIDE_ANNOTATED" else "Whiteboard"),
                 "action_title": rec.get("action_title") or "",
                 "observed_change": observed,
+                "lecturer_explanation": str(rec.get("lecturer_explanation") or "").strip(),
                 "transcription": rec.get("details") or rec.get("transcription") or observed or rec.get("summary") or "",
                 "summary": rec.get("summary") or observed,
                 "key_concept": rec.get("key_concept") or "",

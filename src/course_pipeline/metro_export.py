@@ -43,6 +43,9 @@ NOISE_APP_TOKENS = (
     "new tab",
     "zoom meeting",
     "desktop",
+    "windows command processor",
+    "user account control",
+    "verified publisher",
 )
 
 
@@ -53,7 +56,15 @@ def _is_noise_event(ev: dict[str, Any]) -> bool:
     obs = str(ev.get("observed_change") or ev.get("instructions") or ev.get("summary") or "").strip().lower()
     return any(
         p in obs
-        for p in ("switched to the 'file' tab in powerpoint", "opened start menu", "in the start menu", "start menu", "address bar")
+        for p in (
+            "switched to the 'file' tab in powerpoint",
+            "opened start menu",
+            "in the start menu",
+            "start menu",
+            "address bar",
+            "allow this app to make changes",
+            "verified publisher",
+        )
     )
 
 
@@ -245,12 +256,17 @@ def _step_title_and_desc(
 ) -> tuple[str, str]:
     """Build a short scannable header (t) distinct from the body description (d)."""
     raw_desc = str(
-        ev.get("instructions")
+        ev.get("lecturer_explanation")
+        or ev.get("instructions")
         or ev.get("transcription")
         or ev.get("observed_change")
         or ev.get("summary")
         or ""
     ).strip()
+    lec_exp = str(ev.get("lecturer_explanation") or "").strip()
+    obs_txt = str(ev.get("instructions") or ev.get("observed_change") or "").strip()
+    if lec_exp and obs_txt and lec_exp != obs_txt and lec_exp.lower() not in obs_txt.lower():
+        raw_desc = f"{obs_txt} — {lec_exp}"
     raw_desc = re.sub(r"^User\b", "Lecturer", raw_desc)
     if ev.get("is_presenter_local") and "local" not in raw_desc.lower() and "presenter" not in raw_desc.lower():
         raw_desc = f"{raw_desc} Note: presenter's local environment.".strip()

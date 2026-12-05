@@ -544,6 +544,61 @@ class TestVideoUnderstanding(unittest.TestCase):
             self.assertFalse(frame_matches_ocr({"kind": "TERMINAL", "app_name": "Anaconda Prompt"}, str(slide_img), ocr_lines=ppt_ocr))
             self.assertTrue(frame_matches_ocr({"kind": "SLIDE", "app_name": "PowerPoint"}, str(slide_img), ocr_lines=ppt_ocr))
 
+    def test_strict_f1_snapping_uac_filter_and_timestamped_spoken_pass2(self) -> None:
+        # 1. File tab, Plot, Edit circuit parameters (not paragraph!), Resistor value box tighten, unverified dropped
+        ocr = [
+            {"text": "File", "x": 180.0, "y": 320.0, "w": 32.0, "h": 18.0, "cx": 196.0, "cy": 329.0},
+            {"text": "You can upload a circuit parameters spreadsheet to", "x": 340.0, "y": 500.0, "w": 300.0, "h": 24.0, "cx": 490.0, "cy": 512.0},
+            {"text": "Edit circuit parameters", "x": 160.0, "y": 500.0, "w": 130.0, "h": 34.0, "cx": 225.0, "cy": 517.0},
+            {"text": "Resistor value:", "x": 160.0, "y": 540.0, "w": 90.0, "h": 24.0, "cx": 205.0, "cy": 552.0},
+            {"text": "100.0", "x": 360.0, "y": 540.0, "w": 60.0, "h": 28.0, "cx": 390.0, "cy": 554.0},
+            {"text": "Plot", "x": 175.0, "y": 500.0, "w": 64.0, "h": 32.0, "cx": 207.0, "cy": 516.0},
+        ]
+        snapped = verify_and_snap_marks([
+            {"kind": "click", "label": "Click File tab", "x": 120.0, "y": 290.0},
+            {"kind": "click", "label": "Edit circuit parameters button", "x": 360.0, "y": 512.0},
+            {"kind": "box", "label": "Resistor value input field", "x": 140.0, "y": 530.0, "w": 300.0, "h": 50.0},
+            {"kind": "click", "label": "Click the 'Plot' button for the Current plot", "x": 220.0, "y": 380.0},
+            {"kind": "click", "label": "Click 'Yes' to allow changes", "x": 220.0, "y": 380.0},  # no 'Yes' in OCR -> DROPPED
+        ], None, ocr_lines=ocr)
+        self.assertEqual([m["label"] for m in snapped], [
+            "Click File tab",
+            "Edit circuit parameters button",
+            "Resistor value input field",
+            "Click the 'Plot' button for the Current plot",
+        ])
+        self.assertEqual((snapped[0]["x"], snapped[0]["y"]), (196.0, 329.0))
+        self.assertEqual((snapped[1]["x"], snapped[1]["y"]), (225.0, 517.0))
+        # Box tightened onto 100.0 (not 300-wide sloppy box)
+        self.assertLess(snapped[2]["w"], 120.0)
+        self.assertEqual((snapped[3]["x"], snapped[3]["y"]), (207.0, 516.0))
+
+        # 2. Windows Command Processor UAC dropped by _curate_visual_events
+        cur = _curate_visual_events([
+            ("gui", {"app_name": "Windows Command Processor", "observed_change": "Allow this app to make changes", "timestamp_sec": 10.0}),
+            ("gui", {"app_name": "Python Power Electronics", "observed_change": "Shows simulation form", "timestamp_sec": 20.0}),
+        ])
+        self.assertEqual([c[1]["app_name"] for c in cur], ["Python Power Electronics"])
+
+        # 3. parse_vlm_response preserves lecturer_explanation & Pass 2 receives per-event spoken
+        p = parse_vlm_response(json.dumps({
+            "kind": "GUI_ACTION",
+            "app_or_topic": "PPE",
+            "observed_change": "Time duration set to 1.0.",
+            "lecturer_explanation": "1.0s captures 60 full cycles at 60 Hz.",
+            "marks": [],
+        }))
+        self.assertEqual(p["lecturer_explanation"], "1.0s captures 60 full cycles at 60 Hz.")
+
+        segs = [{"source_video": "v1.mp4", "start_sec": 518.0, "end_sec": 525.0, "text": "60 cycles at 60 Hz"}]
+        bundle = build_course_bundle("C", "c", [], segs, [{
+            "source_video": "v1.mp4", "timestamp_sec": 520.0, "kind": "GUI_ACTION",
+            "app_name": "PPE", "observed_change": "Set 1.0", "instructions": "Set 1.0", "summary": "Set 1.0", "marks": [],
+        }], [])
+        seen_prompts: list[str] = []
+        synthesize_bundle(bundle, backend="local_qwen", local_runner=lambda pr, _m: (seen_prompts.append(pr) or "{}"))
+        self.assertIn("60 cycles at 60 Hz", seen_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

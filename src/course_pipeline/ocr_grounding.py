@@ -11,9 +11,9 @@ EDGE_MAX = 988.0
 
 _STOP_WORDS = {
     "click", "clicked", "select", "selected", "button", "field", "input", "menu", "option",
-    "icon", "tab", "box", "dropdown", "window", "folder", "file", "to", "on", "the", "a",
-    "an", "for", "in", "of", "with", "now", "contains", "set", "from", "open", "launch",
-    "typed", "command", "value", "area", "bar", "view", "edit",
+    "icon", "box", "dropdown", "window", "folder", "to", "on", "the", "a", "an", "for",
+    "in", "of", "with", "now", "contains", "set", "from", "launch", "typed", "command",
+    "value", "area", "bar", "section", "allow", "changes",
 }
 _OCR_ENGINE: Any = None
 _OCR_UNAVAILABLE = False
@@ -79,21 +79,34 @@ def extract_ocr_lines(img_path: str | None) -> list[dict[str, Any]] | None:
         return None
 
 
-def _tokens(text: str) -> list[str]:
-    raw = re.findall(r"[a-z0-9_.\-]+", text.lower())
+def _tokens(text: str, *, prefer_quoted: bool = False) -> list[str]:
+    source = text
+    if prefer_quoted:
+        quoted = re.findall(r"'([^']{1,40})'", text)
+        if quoted:
+            q_toks = _tokens(" ".join(quoted), prefer_quoted=False)
+            if q_toks:
+                return q_toks
+    raw = re.findall(r"[a-z0-9_.\-]+", source.lower())
     out: list[str] = []
+    seen: set[str] = set()
     for tok in raw:
         t = tok.strip("._-")
-        if t and t not in _STOP_WORDS and (len(t) >= 2 or t.isdigit()):
+        if t and t not in _STOP_WORDS and (len(t) >= 2 or t.isdigit()) and t not in seen:
+            seen.add(t)
             out.append(t)
     return out
 
 
-def _match_score(target_toks: list[str], ocr_text: str) -> tuple[float, bool]:
+def _match_score(target_toks: list[str], ocr_text: str, *, reject_long: bool = False) -> tuple[float, float, float, bool]:
+    """Return (f1, recall, precision, exact_specific) against ocr_text."""
     if not target_toks or not ocr_text:
-        return 0.0, False
+        return 0.0, 0.0, 0.0, False
     low = ocr_text.lower()
-    ocr_words = set(re.findall(r"[a-z0-9_.\-]+", low))
+    ocr_words_list = re.findall(r"[a-z0-9_.\-]+", low)
+    if reject_long and len(ocr_words_list) > max(6, len(target_toks) + 3):
+        return 0.0, 0.0, 0.0, False
+    ocr_words = set(ocr_words_list)
     hits = 0
     exact_specific = False
     for tok in target_toks:
@@ -101,7 +114,12 @@ def _match_score(target_toks: list[str], ocr_text: str) -> tuple[float, bool]:
             hits += 1
             if any(c.isdigit() or c in "._" for c in tok):
                 exact_specific = True
-    return hits / len(target_toks), exact_specific
+    if hits == 0:
+        return 0.0, 0.0, 0.0, False
+    recall = hits / len(target_toks)
+    precision = hits / max(1, len(ocr_words))
+    f1 = (2.0 * precision * recall / (precision + recall)) if (precision + recall) > 0 else 0.0
+    return f1, recall, precision, exact_specific
 
 
 def _mark_bounds(m: dict[str, Any]) -> tuple[float, float, float, float, float, float]:
@@ -139,7 +157,8 @@ def _snap_mark_to_line(
             for c in all_lines
             if c is not line
             and not _is_chrome(c)
-            and abs(float(c["cy"]) - lcy) <= 45.0
+            and len(c["text"]) <= 24
+            and abs(float(c["cy"]) - lcy) <= 24.0
             and 0.0 <= float(c["x"]) - lx1 <= 220.0
         ]
         if right_cands:
@@ -199,12 +218,14 @@ def verify_and_snap_marks(
             out.append(m)
             continue
         lbl = f"{m.get('label', '')} {m.get('value', '')}".strip()
-        toks = _tokens(lbl)
+        has_quoted = bool(re.search(r"'[^']{1,40}'", lbl))
+        toks = _tokens(lbl, prefer_quoted=True)
         if not toks:
             out.append(m)
             continue
 
         want_input = any(w in lbl.lower() for w in ("input", "field"))
+        reject_long = k in ("click", "circle")
         x0, y0, x1, y1, cx, cy = _mark_bounds(m)
         local_lines = [
             ln
@@ -217,33 +238,32 @@ def verify_and_snap_marks(
 
         best_local: tuple[float, float, dict[str, Any]] | None = None
         for ln in local_lines:
-            sc, _ = _match_score(toks, ln["text"])
+            f1, _rec, _prec, _ = _match_score(toks, ln["text"], reject_long=reject_long)
             dist = math.hypot(float(ln["cx"]) - cx, float(ln["cy"]) - cy)
-            if best_local is None or (sc, -dist) > (best_local[0], best_local[1]):
-                best_local = (sc, -dist, ln)
+            if best_local is None or (f1, -dist) > (best_local[0], best_local[1]):
+                best_local = (f1, -dist, ln)
 
-        if best_local is not None and best_local[0] >= 0.5:
-            if k == "click" and abs(best_local[1]) <= 70.0:
-                out.append(_snap_mark_to_line(m, best_local[2], lines, want_input))
-            else:
-                out.append(m)
+        if best_local is not None and best_local[0] >= 0.55:
+            out.append(_snap_mark_to_line(m, best_local[2], lines, want_input))
             continue
 
-        best_global: tuple[float, bool, float, dict[str, Any]] | None = None
+        best_global: tuple[float, bool, float, float, float, dict[str, Any]] | None = None
         for ln in lines:
             if _is_chrome(ln):
                 continue
-            sc, exact = _match_score(toks, ln["text"])
+            f1, rec, prec, exact = _match_score(toks, ln["text"], reject_long=reject_long)
             dist = math.hypot(float(ln["cx"]) - cx, float(ln["cy"]) - cy)
-            cand = (sc, exact, -dist, ln)
-            if best_global is None or (cand[0], cand[1], cand[2]) > (best_global[0], best_global[1], best_global[2]):
+            cand = (f1, exact, rec, prec, -dist, ln)
+            if best_global is None or (cand[0], cand[1], cand[4]) > (best_global[0], best_global[1], best_global[4]):
                 best_global = cand
 
-        if best_global is not None and (best_global[0] >= 0.6 or (best_global[1] and best_global[0] >= 0.3)):
-            out.append(_snap_mark_to_line(m, best_global[3], lines, want_input))
-        elif not local_lines:
-            out.append(m)
-        # Else: local OCR exists and contradicts the mark with no global match -> drop mark
+        if best_global is not None and (
+            best_global[0] >= 0.60
+            or (has_quoted and best_global[2] == 1.0 and best_global[3] >= 0.5)
+            or (best_global[1] and best_global[0] >= 0.40)
+        ):
+            out.append(_snap_mark_to_line(m, best_global[5], lines, want_input))
+        # Strict trust rule: never leave an unverified mark on the screenshot
     return out
 
 

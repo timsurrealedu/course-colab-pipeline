@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Callable
 
-from course_pipeline.bundle_builder import normalize_check
+from course_pipeline.bundle_builder import build_transcript_window, normalize_check
 
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
 VALID_MODES = {"student_workflow", "file_inspection", "concept_explanation", "presenter_setup", "troubleshooting"}
@@ -331,10 +331,21 @@ def synthesize_bundle(
             sid = f"m{m_idx}_s{s_idx}"
             station_map[sid] = stn
 
+            stn_verbs = stn.get("verbatim") or []
+            stn_vid = str(stn.get("source_video") or "")
             all_ev_items: list[tuple[str, dict[str, Any]]] = []
             for i, g in enumerate(stn.get("gui_steps") or []):
                 ev_id = f"{sid}_g{i}"
                 event_map[ev_id] = g
+                spoken = build_transcript_window(
+                    stn_verbs,
+                    stn_vid,
+                    float(g.get("timestamp_sec") or 0.0),
+                    before_sec=25.0,
+                    after_sec=35.0,
+                    before_chars=300,
+                    after_chars=450,
+                )
                 all_ev_items.append((
                     ev_id,
                     {
@@ -342,6 +353,7 @@ def synthesize_bundle(
                         "kind": g.get("kind") or "GUI_DEMO",
                         "app": g.get("app_name") or "",
                         "obs": str(g.get("observed_change") or g.get("instructions") or "")[:160],
+                        "spoken": spoken,
                         "cmd": str(g.get("cmd") or "")[:100],
                         "local": bool(g.get("is_presenter_local", False)),
                         "mark_labels": [str(m.get("label") or "") for m in (g.get("marks") or [])],
@@ -350,6 +362,15 @@ def synthesize_bundle(
             for i, w in enumerate(stn.get("whiteboards") or []):
                 ev_id = f"{sid}_w{i}"
                 event_map[ev_id] = w
+                spoken = build_transcript_window(
+                    stn_verbs,
+                    stn_vid,
+                    float(w.get("timestamp_sec") or 0.0),
+                    before_sec=25.0,
+                    after_sec=35.0,
+                    before_chars=300,
+                    after_chars=450,
+                )
                 all_ev_items.append((
                     ev_id,
                     {
@@ -357,6 +378,7 @@ def synthesize_bundle(
                         "kind": w.get("kind") or "WHITEBOARD",
                         "topic": w.get("topic") or "",
                         "obs": str(w.get("observed_change") or w.get("transcription") or "")[:160],
+                        "spoken": spoken,
                         "mark_labels": [str(m.get("label") or "") for m in (w.get("marks") or [])],
                     },
                 ))
@@ -387,7 +409,8 @@ def synthesize_bundle(
         "traps (list of strings), check ({q,correct,wrong,why_ok,why_wrong}), "
         "callouts ([{kind:'read_only'|'env_note',text:'...'}]), "
         "events ({<ev_id>:{action_title,summary,details,cmd,mark_labels:[...]}}).\n"
-        "Rules: Never tell students to create/edit read_only_provided files—frame inspection steps as 'Inspect...' or 'Note syntax...'. "
+        "Rules: Ground every step's details and station bigidea/term_desc/traps directly in each event's 'spoken' transcript (translate Indonesian/mixed speech into clear English, keeping exact equations, parameter values, and caveats; never assume what is not spoken or shown). "
+        "Never tell students to create/edit read_only_provided files—frame inspection steps as 'Inspect...' or 'Note syntax...'. "
         "Flag presenter-local commands/paths and state canonical student commands. Keep mark_labels same length as input.\n"
     )
 
