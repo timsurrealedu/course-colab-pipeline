@@ -500,7 +500,7 @@ def synthesize_bundle(
                         ev["cmd"] = str(ev_patch["cmd"]).strip()
                     new_labels = ev_patch.get("mark_labels")
                     marks = ev.get("marks")
-                    if isinstance(new_labels, list) and isinstance(marks, list):
+                    if resolved != "local_qwen" and isinstance(new_labels, list) and isinstance(marks, list):
                         for m_obj, lbl in zip(marks, new_labels):
                             if isinstance(m_obj, dict) and str(lbl or "").strip():
                                 m_obj["label"] = str(lbl).strip()[:64]

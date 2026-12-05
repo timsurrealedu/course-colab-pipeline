@@ -33,11 +33,31 @@ def _trim_words(text: str, max_chars: int) -> str:
     return ((cut or txt[: max(1, max_chars - 1)]).rstrip(" ,;:-")) + "…"
 
 
+NOISE_APP_TOKENS = (
+    "anydesk",
+    "teamviewer",
+    "start menu",
+    "taskbar",
+    "browser new tab",
+    "new tab",
+    "zoom meeting",
+    "desktop",
+)
+
+
+def _is_noise_event(ev: dict[str, Any]) -> bool:
+    app = str(ev.get("app_name") or ev.get("topic") or "").strip().lower()
+    if any(tok in app for tok in NOISE_APP_TOKENS):
+        return True
+    obs = str(ev.get("observed_change") or ev.get("instructions") or ev.get("summary") or "").strip().lower()
+    return any(p in obs for p in ("switched to the 'file' tab in powerpoint", "opened start menu", "address bar"))
+
+
 def _curate_visual_events(
     visual_events: list[tuple[str, dict[str, Any]]],
     max_steps: int = 14,
 ) -> list[tuple[str, dict[str, Any]]]:
-    """Filter broken JSON/empty events and select up to max_steps representative chronological frames."""
+    """Filter broken JSON/empty/OS-noise events and select up to max_steps representative chronological frames."""
     clean: list[tuple[str, dict[str, Any]]] = []
     for ev_mode, ev in visual_events:
         raw_txt = str(
@@ -50,6 +70,10 @@ def _curate_visual_events(
         if not raw_txt or "```json" in raw_txt or raw_txt.startswith("{"):
             continue
         clean.append((ev_mode, ev))
+
+    non_noise = [(m, e) for m, e in clean if not _is_noise_event(e)]
+    if non_noise:
+        clean = non_noise
 
     if len(clean) <= max_steps:
         return clean
@@ -170,6 +194,45 @@ def _export_frame_asset(
     return res
 
 
+def _filter_grounded_marks(marks: list[dict[str, Any]], img_path: str | None) -> list[dict[str, Any]]:
+    """Drop marks on webcam PiP overlays or flat blank patches (when image itself has real UI texture)."""
+    if not marks or not img_path or not Path(img_path).is_file():
+        return marks
+    try:
+        from PIL import Image, ImageStat
+
+        with Image.open(img_path) as im:
+            gray = im.convert("L")
+            w, h = gray.size
+            if ImageStat.Stat(gray).stddev[0] < 15.0:
+                return marks
+            kept: list[dict[str, Any]] = []
+            for m in marks:
+                k = m.get("kind")
+                if k in ("box", "type", "highlight"):
+                    x0, y0, mw, mh = float(m["x"]), float(m["y"]), float(m["w"]), float(m["h"])
+                    cx, cy = x0 + mw / 2.0, y0 + mh / 2.0
+                    px0, py0 = max(0, int(x0 * w / 1000.0)), max(0, int(y0 * h / 1000.0))
+                    px1, py1 = min(w, max(px0 + 4, int((x0 + mw) * w / 1000.0))), min(h, max(py0 + 4, int((y0 + mh) * h / 1000.0)))
+                elif k in ("click", "circle"):
+                    cx, cy = float(m["x"]), float(m["y"])
+                    pad = float(m.get("r", 25.0)) if k == "circle" else 25.0
+                    px0, py0 = max(0, int((cx - pad) * w / 1000.0)), max(0, int((cy - pad) * h / 1000.0))
+                    px1, py1 = min(w, max(px0 + 4, int((cx + pad) * w / 1000.0))), min(h, max(py0 + 4, int((cy + pad) * h / 1000.0)))
+                else:
+                    kept.append(m)
+                    continue
+                if cx >= 830.0 and cy <= 165.0:
+                    continue
+                crop_std = ImageStat.Stat(gray.crop((px0, py0, px1, py1))).stddev[0]
+                if crop_std < 8.0:
+                    continue
+                kept.append(m)
+            return kept
+    except Exception:
+        return marks
+
+
 def _compute_auto_zoom(marks: list[dict[str, Any]]) -> list[int] | None:
     """Compute a padded [x, y, w, h] zoom box when marks cluster within <68% of the frame."""
     xs: list[float] = []
@@ -199,12 +262,10 @@ def _compute_auto_zoom(marks: list[dict[str, Any]]) -> list[int] | None:
     pad_x = max(70.0, span_w * 0.20)
     pad_y_top = max(95.0, span_h * 0.28)
     pad_y_bot = max(60.0, span_h * 0.18)
-    zx = max(0.0, min_x - pad_x)
-    zy = max(0.0, min_y - pad_y_top)
-    zw = min(1000.0 - zx, max(540.0, (max_x + pad_x) - zx))
-    zh = min(1000.0 - zy, max(380.0, (max_y + pad_y_bot) - zy))
-    zx = max(0.0, min(zx, 1000.0 - zw))
-    zy = max(0.0, min(zy, 1000.0 - zh))
+    zw = min(1000.0, max(540.0, (max_x + pad_x) - (min_x - pad_x)))
+    zh = min(1000.0, max(380.0, (max_y + pad_y_bot) - (min_y - pad_y_top)))
+    zx = max(0.0, min(min_x - pad_x, 1000.0 - zw))
+    zy = max(0.0, min(min_y - pad_y_top, 1000.0 - zh))
     return [round(zx), round(zy), round(zw), round(zh)]
 
 
@@ -332,7 +393,10 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                     fid = frame_id_by_img[rel_img]
 
                 ev_kind = str(ev.get("kind") or "")
-                marks = normalize_marks(ev.get("marks"), frame_kind=ev_kind)
+                marks = _filter_grounded_marks(
+                    normalize_marks(ev.get("marks"), frame_kind=ev_kind),
+                    ev.get("image_path"),
+                )
                 raw_desc = str(
                     ev.get("instructions")
                     or ev.get("transcription")

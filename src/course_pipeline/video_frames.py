@@ -29,7 +29,14 @@ def _frame_signature(frame: Any, cv2: Any, np: Any) -> Any:
     return blurred.astype(np.float32) / 255.0
 
 
-def _compute_visual_diff(curr: Any, prev: Any, np: Any, grid_rows: int = 6, grid_cols: int = 8) -> tuple[float, float]:
+def _compute_visual_diff(
+    curr: Any,
+    prev: Any,
+    np: Any,
+    grid_rows: int = 6,
+    grid_cols: int = 8,
+    ignore_pip_corner: bool = True,
+) -> tuple[float, float]:
     """Return (global_mean_l1, max_tile_l1) to catch both slide flips and small UI/board edits."""
     abs_diff = np.abs(curr - prev)
     global_diff = float(np.mean(abs_diff))
@@ -39,6 +46,10 @@ def _compute_visual_diff(curr: Any, prev: Any, np: Any, grid_rows: int = 6, grid
     trimmed = abs_diff[: tile_h * grid_rows, : tile_w * grid_cols]
     tiles = trimmed.reshape(grid_rows, tile_h, grid_cols, tile_w)
     tile_means = tiles.mean(axis=(1, 3))
+    if ignore_pip_corner and grid_rows >= 4 and grid_cols >= 4:
+        # Suppress top-right lecturer webcam PiP movement from triggering UI keyframes
+        tile_means = tile_means.copy()
+        tile_means[:2, -2:] = 0.0
     max_tile_diff = float(np.max(tile_means))
     return global_diff, max_tile_diff
 

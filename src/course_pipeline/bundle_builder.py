@@ -430,6 +430,8 @@ def build_vlm_keyframe_prompt(
         f"Rules: Put 0-{max_marks} tight 0..1000 marks directly on the active button, cell, text, or equation "
         "(never empty background; keep coordinates inside [12, 988]; for arrow use from:[x,y], to:[x,y]). "
         "Prefer box/highlight for UI rows, files, cells, and terminal lines; only use click on actual clickable buttons/menus (never on a terminal window). "
+        "Classify remote-desktop chrome (AnyDesk/TeamViewer), Zoom/Meet overlays, Windows Start Menu, empty Desktop, or Browser New Tab as kind='OTHER'. "
+        "Set app_or_topic strictly to the actual foreground window visible in Image 2 (never claim an app from the transcript is open if Image 2 still shows PowerPoint or another window), and never place marks on a webcam video overlay. "
         "Do NOT invent instructions to create or edit a file unless the transcript explicitly says students must create/edit it. "
         "Set is_presenter_local=true if paths/conda envs look specific to the presenter's machine.\n"
         f"Spoken context:\n{nearby_text[:1600]}"

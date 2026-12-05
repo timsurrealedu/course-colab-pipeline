@@ -21,7 +21,13 @@ from course_pipeline.bundle_builder import (
     transpose_cached_marks,
     vlm_records_to_events,
 )
-from course_pipeline.metro_export import _compute_auto_zoom, export_to_metro_guide
+from course_pipeline.metro_export import (
+    _compute_auto_zoom,
+    _curate_visual_events,
+    _filter_grounded_marks,
+    export_to_metro_guide,
+)
+from course_pipeline.video_frames import _compute_visual_diff
 from course_pipeline.synthesizer import build_course_context, synthesize_bundle
 from course_pipeline.task_entry import main as task_main
 
@@ -215,10 +221,15 @@ class TestVideoUnderstanding(unittest.TestCase):
             }
             out_bundle = synthesize_bundle(bundle, ctx, backend="local_qwen", local_runner=lambda _p, _m: json.dumps(synth_reply))
             ev = out_bundle["modules"][0]["stations"][0]["gui_steps"][0]
-            # Coordinates strictly preserved
+            # Coordinates strictly preserved, and local_qwen keeps original Pass 1 mark label
             self.assertEqual((ev["marks"][0]["x"], ev["marks"][0]["y"], ev["marks"][0]["w"], ev["marks"][0]["h"]), (111.0, 222.0, 333.0, 44.0))
             self.assertEqual(ev["hotspot"]["target"], [111.0, 222.0, 333.0, 44.0])
-            self.assertEqual(ev["marks"][0]["label"], "Syntax cell")
+            self.assertEqual(ev["marks"][0]["label"], "Cell A1")
+
+            with patch.dict("os.environ", {"GEMINI_API_KEY": "fake-key"}), \
+                 patch("course_pipeline.synthesizer._gemini_generate_json", return_value=synth_reply):
+                out_gem = synthesize_bundle(bundle, ctx, backend="gemini")
+                self.assertEqual(out_gem["modules"][0]["stations"][0]["gui_steps"][0]["marks"][0]["label"], "Syntax cell")
 
             guide_dir = export_to_metro_guide(out_bundle, tmp / "comphys")
             html_txt = (guide_dir / "content.html").read_text(encoding="utf-8")
@@ -400,6 +411,48 @@ class TestVideoUnderstanding(unittest.TestCase):
             # No mid-word truncation like "are display"
             for st in spec["steps"]:
                 self.assertNotIn("are display\"", st["t"])
+
+    def test_right_edge_zoom_noise_filter_blank_mark_filter_and_pip_diff(self) -> None:
+        # 1. Right-edge zoom stays >= 540x380 and inside 0..1000
+        z = _compute_auto_zoom([{"kind": "click", "x": 866.5, "y": 486.5}])
+        self.assertIsNotNone(z)
+        self.assertGreaterEqual(z[2], 540)
+        self.assertGreaterEqual(z[3], 380)
+        self.assertLessEqual(z[0] + z[2], 1000)
+        self.assertLessEqual(z[1] + z[3], 1000)
+
+        # 2. Noise app filter drops AnyDesk / Start Menu / Browser New Tab
+        curated = _curate_visual_events([
+            ("gui", {"app_name": "AnyDesk", "observed_change": "Remote window", "timestamp_sec": 1.0}),
+            ("gui", {"app_name": "Start Menu", "observed_change": "Opened Start Menu", "timestamp_sec": 2.0}),
+            ("gui", {"app_name": "Browser New Tab", "observed_change": "Address bar", "timestamp_sec": 3.0}),
+            ("gui", {"app_name": "Python Power Electronics", "observed_change": "Clicked Run", "timestamp_sec": 4.0}),
+        ])
+        self.assertEqual(len(curated), 1)
+        self.assertEqual(curated[0][1]["app_name"], "Python Power Electronics")
+
+        # 3. Blank-patch & webcam-PiP mark filter on a textured image
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            img = tmp / "ui.png"
+            canvas = np.full((360, 640, 3), 255, dtype=np.uint8)
+            cv2.putText(canvas, "Simulation Parameters", (40, 180), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 0, 0), 2)
+            cv2.rectangle(canvas, (540, 5), (635, 60), (80, 20, 120), -1)  # top-right webcam PiP
+            cv2.imwrite(str(img), canvas)
+
+            filtered = _filter_grounded_marks([
+                {"kind": "box", "label": "Text", "x": 50.0, "y": 400.0, "w": 300.0, "h": 150.0},
+                {"kind": "box", "label": "Blank", "x": 50.0, "y": 50.0, "w": 100.0, "h": 80.0},
+                {"kind": "click", "label": "Webcam", "x": 920.0, "y": 80.0},
+            ], str(img))
+            self.assertEqual([m["label"] for m in filtered], ["Text"])
+
+        # 4. _compute_visual_diff ignores top-right webcam PiP motion
+        a = np.zeros((180, 320), dtype=np.float32)
+        b = a.copy()
+        b[:40, 260:] = 1.0  # top-right corner only
+        _, tile_diff = _compute_visual_diff(b, a, np, ignore_pip_corner=True)
+        self.assertEqual(tile_diff, 0.0)
 
 
 if __name__ == "__main__":
