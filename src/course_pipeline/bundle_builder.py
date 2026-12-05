@@ -19,6 +19,7 @@ VALID_KINDS = {
 }
 GUI_KINDS = {"GUI_DEMO", "GUI_ACTION", "GUI_INSPECTION", "TERMINAL"}
 BOARD_KINDS = {"WHITEBOARD", "SLIDE_ANNOTATED"}
+TERMINAL_APP_TOKENS = ("prompt", "terminal", "powershell", "bash", "shell", "cmd.exe")
 VALID_MARK_KINDS = {"box", "circle", "click", "type", "highlight", "arrow"}
 VALID_ROLES = {"v", "c", "r", "k", "g", "a"}
 EDGE_MIN = 12.0
@@ -85,6 +86,7 @@ def normalize_marks(
     *,
     box_order: str = "yxyx",
     frame_kind: str = "",
+    app_name: str = "",
 ) -> list[dict[str, Any]]:
     """Normalize Gemini/Qwen 0..1000 marks into safe walkthrough.js overlay objects."""
     if not isinstance(raw_marks, list):
@@ -92,13 +94,14 @@ def normalize_marks(
     out: list[dict[str, Any]] = []
     next_n = 1
     fk = frame_kind.upper().strip()
+    is_terminal_app = fk == "TERMINAL" or any(tok in app_name.lower() for tok in TERMINAL_APP_TOKENS)
     for raw in raw_marks[:max_marks]:
         if not isinstance(raw, dict):
             continue
         kind = str(raw.get("kind") or "box").lower().strip()
         if kind not in VALID_MARK_KINDS:
             kind = "box"
-        if fk == "TERMINAL" and kind == "click":
+        if is_terminal_app and kind == "click":
             continue
         label = str(raw.get("label") or "").strip()[:64]
         role = str(raw.get("role") or "").strip().lower()
@@ -331,13 +334,15 @@ def transpose_cached_marks(rec: dict[str, Any]) -> dict[str, Any]:
     """Flip x<->y and w<->h on already-normalized marks and hotspot.target from xyxy->yxyx caches."""
     out = dict(rec)
     fk = str(out.get("kind") or "").upper().strip()
+    app_lbl = str(out.get("app_or_topic") or out.get("app_name") or "").lower()
+    is_terminal_app = fk == "TERMINAL" or any(tok in app_lbl for tok in TERMINAL_APP_TOKENS)
     new_marks: list[dict[str, Any]] = []
     for m in out.get("marks") or []:
         if not isinstance(m, dict):
             continue
         mk = dict(m)
         k = mk.get("kind")
-        if fk == "TERMINAL" and k == "click":
+        if is_terminal_app and k == "click":
             continue
         if k in ("box", "type", "highlight") and all(key in mk for key in ("x", "y", "w", "h")):
             mk["x"], mk["y"], mk["w"], mk["h"] = mk["y"], mk["x"], mk["h"], mk["w"]
@@ -494,9 +499,10 @@ def parse_vlm_response(raw_text: str, *, box_order: str = "yxyx") -> dict[str, A
                 or summary
             ).strip()
             cmd = _sanitize_cmd(str(data.get("cmd") or ocr_cmd).strip(), kind)
+            app_lbl = str(data.get("app_or_topic") or data.get("topic") or data.get("app_name") or "").strip()
             return {
                 "kind": kind,
-                "app_or_topic": str(data.get("app_or_topic") or data.get("topic") or data.get("app_name") or "").strip(),
+                "app_or_topic": app_lbl,
                 "action_title": str(data.get("action_title") or "").strip(),
                 "observed_change": observed or details,
                 "ocr_cmd_or_values": ocr_cmd or cmd,
@@ -506,7 +512,7 @@ def parse_vlm_response(raw_text: str, *, box_order: str = "yxyx") -> dict[str, A
                 "key_concept": str(data.get("key_concept") or "").strip(),
                 "cmd": cmd,
                 "trap": str(data.get("trap") or "").strip(),
-                "marks": normalize_marks(data.get("marks"), box_order=box_order, frame_kind=kind),
+                "marks": normalize_marks(data.get("marks"), box_order=box_order, frame_kind=kind, app_name=app_lbl),
                 "hotspot": normalize_hotspot(data.get("hotspot"), box_order=box_order),
                 "check": normalize_check(data.get("check")),
             }

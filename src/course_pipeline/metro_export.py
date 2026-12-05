@@ -8,7 +8,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from course_pipeline.bundle_builder import _sanitize_cmd, normalize_check, normalize_hotspot, normalize_marks
+from course_pipeline.bundle_builder import _format_ts, _sanitize_cmd, normalize_check, normalize_hotspot, normalize_marks
 
 LINE_PALETTE = ["#1b79cd", "#cf450e", "#29823b", "#7048e8", "#a61e4d", "#b35c00"]
 
@@ -50,7 +50,10 @@ def _is_noise_event(ev: dict[str, Any]) -> bool:
     if any(tok in app for tok in NOISE_APP_TOKENS):
         return True
     obs = str(ev.get("observed_change") or ev.get("instructions") or ev.get("summary") or "").strip().lower()
-    return any(p in obs for p in ("switched to the 'file' tab in powerpoint", "opened start menu", "address bar"))
+    return any(
+        p in obs
+        for p in ("switched to the 'file' tab in powerpoint", "opened start menu", "in the start menu", "start menu", "address bar")
+    )
 
 
 def _curate_visual_events(
@@ -222,7 +225,7 @@ def _filter_grounded_marks(marks: list[dict[str, Any]], img_path: str | None) ->
                 else:
                     kept.append(m)
                     continue
-                if cx >= 830.0 and cy <= 165.0:
+                if (cx >= 830.0 and cy <= 165.0) or (cx <= 220.0 and cy <= 55.0):
                     continue
                 crop_std = ImageStat.Stat(gray.crop((px0, py0, px1, py1))).stddev[0]
                 if crop_std < 8.0:
@@ -231,6 +234,61 @@ def _filter_grounded_marks(marks: list[dict[str, Any]], img_path: str | None) ->
             return kept
     except Exception:
         return marks
+
+
+def _step_title_and_desc(
+    ev: dict[str, Any],
+    app_lbl: str,
+    marks: list[dict[str, Any]],
+    cmd_val: str,
+) -> tuple[str, str]:
+    """Build a short scannable header (t) distinct from the body description (d)."""
+    raw_desc = str(
+        ev.get("instructions")
+        or ev.get("transcription")
+        or ev.get("observed_change")
+        or ev.get("summary")
+        or ""
+    ).strip()
+    raw_desc = re.sub(r"^User\b", "Lecturer", raw_desc)
+    if ev.get("is_presenter_local") and "local" not in raw_desc.lower() and "presenter" not in raw_desc.lower():
+        raw_desc = f"{raw_desc} Note: presenter's local environment.".strip()
+    desc_txt = _short_sentence(raw_desc or app_lbl, 30)
+
+    ev_kind = str(ev.get("kind") or "").upper()
+    short_app = _trim_words(app_lbl.split(" - ")[0].strip() or app_lbl, 24)
+    ts_str = _format_ts(float(ev.get("timestamp_sec") or 0.0))
+
+    act = str(ev.get("action_title") or "").strip()
+    title = ""
+    if act and not desc_txt.lower().startswith(act.lower()[:24]):
+        title = _trim_words(act, 48)
+    elif cmd_val:
+        first_cmd = cmd_val.splitlines()[0].strip()
+        if ev.get("is_presenter_local") and first_cmd.lower().startswith("cd "):
+            title = "Navigate to working directory"
+        else:
+            title = _trim_words(f"Run {first_cmd}", 48)
+    else:
+        lbl = next(
+            (str(m.get("label") or "").strip() for m in marks if str(m.get("label") or "").strip() and str(m.get("label") or "").strip().lower() != "typed command"),
+            "",
+        )
+        if lbl:
+            if ev_kind == "GUI_INSPECTION":
+                lbl = re.sub(r"^(?:Click(?:ed)?\s+(?:on|to|the)?\s*)", "", lbl, flags=re.IGNORECASE).strip() or lbl
+            title = _trim_words(lbl, 46)
+        else:
+            q_m = re.search(r"'([^']{3,36})'", raw_desc)
+            if q_m:
+                target = q_m.group(1).strip()
+                title = _trim_words(f"Inspect {target}" if ev_kind == "GUI_INSPECTION" else f"{short_app}: {target}", 48)
+            else:
+                title = f"{short_app} · {ts_str}"
+
+    if not title or desc_txt.startswith(title.rstrip("…")):
+        title = f"{short_app} · {ts_str}"
+    return title, desc_txt
 
 
 def _compute_auto_zoom(marks: list[dict[str, Any]]) -> list[int] | None:
@@ -365,11 +423,16 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
             check = _domain_check(stn, siblings)
 
             # Build lead visual: Kit.gui / Kit.board when video captures exist, else Kit.flow from slides
-            visual_events: list[tuple[str, dict[str, Any]]] = [
-                ("gui", g) for g in gui_steps
-            ] + [
-                ("board", w) for w in whiteboards
-            ]
+            visual_events: list[tuple[str, dict[str, Any]]] = []
+            for ev_mode, ev in [("gui", g) for g in gui_steps] + [("board", w) for w in whiteboards]:
+                ev_copy = dict(ev)
+                app_lbl = str(ev_copy.get("app_name") or ev_copy.get("topic") or ("GUI" if ev_mode == "gui" else "Whiteboard")).strip()
+                ev_kind = str(ev_copy.get("kind") or "")
+                ev_copy["marks"] = _filter_grounded_marks(
+                    normalize_marks(ev_copy.get("marks"), frame_kind=ev_kind, app_name=app_lbl),
+                    ev_copy.get("image_path"),
+                )
+                visual_events.append((ev_mode, ev_copy))
             visual_events.sort(key=lambda item: float(item[1].get("timestamp_sec", 0.0)))
             curated_events = _curate_visual_events(visual_events, max_steps=14)
 
@@ -393,30 +456,9 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                     fid = frame_id_by_img[rel_img]
 
                 ev_kind = str(ev.get("kind") or "")
-                marks = _filter_grounded_marks(
-                    normalize_marks(ev.get("marks"), frame_kind=ev_kind),
-                    ev.get("image_path"),
-                )
-                raw_desc = str(
-                    ev.get("instructions")
-                    or ev.get("transcription")
-                    or ev.get("observed_change")
-                    or ev.get("summary")
-                    or ""
-                ).strip()
-                if ev.get("action_title"):
-                    step_title = _trim_words(str(ev["action_title"]), 64)
-                else:
-                    first_clause = re.split(r"[.;\n]", raw_desc)[0].strip() or str(ev.get("topic") or app_lbl)
-                    if app_lbl and app_lbl.lower() not in first_clause.lower() and len(first_clause) < 36:
-                        step_title = _trim_words(f"{app_lbl}: {first_clause}", 52)
-                    else:
-                        step_title = _trim_words(first_clause, 52)
-                if ev.get("is_presenter_local") and "local" not in raw_desc.lower() and "presenter" not in raw_desc.lower():
-                    raw_desc = f"{raw_desc} (presenter's local environment)".strip()
-                desc_txt = _short_sentence(raw_desc or step_title, 30)
-                if desc_txt.rstrip(".…") == step_title.rstrip(".…"):
-                    desc_txt = f"{app_lbl} — {desc_txt}" if app_lbl.lower() not in desc_txt.lower() else desc_txt
+                marks = ev.get("marks") or []
+                cmd_val = _sanitize_cmd(str(ev.get("cmd") or ""), ev_kind)
+                step_title, desc_txt = _step_title_and_desc(ev, app_lbl, marks, cmd_val)
                 step_obj: dict[str, Any] = {
                     "frame": fid,
                     "t": step_title,
@@ -426,7 +468,6 @@ def export_to_metro_guide(bundle: dict[str, Any], output_dir: str | Path) -> Pat
                 zoom = _compute_auto_zoom(marks)
                 if zoom:
                     step_obj["zoom"] = zoom
-                cmd_val = _sanitize_cmd(str(ev.get("cmd") or ""), ev_kind)
                 if cmd_val:
                     step_obj["cmd"] = cmd_val
                 hs = normalize_hotspot(ev.get("hotspot"))

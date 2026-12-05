@@ -454,6 +454,54 @@ class TestVideoUnderstanding(unittest.TestCase):
         _, tile_diff = _compute_visual_diff(b, a, np, ignore_pip_corner=True)
         self.assertEqual(tile_diff, 0.0)
 
+    def test_terminal_app_drops_click_chrome_bar_and_distinct_t_d(self) -> None:
+        # 1. Anaconda Prompt with kind=GUI_ACTION still drops click marks
+        mks = normalize_marks(
+            [{"kind": "click", "label": "Click to open resistor.ckt", "x": 162.0, "y": 393.5}],
+            frame_kind="GUI_ACTION",
+            app_name="Anaconda Prompt",
+        )
+        self.assertEqual(mks, [])
+
+        # 2. Top-left AnyDesk bar mark (12, 12) is dropped by _filter_grounded_marks
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            img = tmp / "ui2.png"
+            canvas = np.full((360, 640, 3), 255, dtype=np.uint8)
+            cv2.putText(canvas, "AnyDesk", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 0), 2)
+            cv2.putText(canvas, "Run Simulation", (150, 200), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2)
+            cv2.imwrite(str(img), canvas)
+
+            kept = _filter_grounded_marks([
+                {"kind": "click", "label": "AnyDesk bar", "x": 12.0, "y": 12.0},
+                {"kind": "box", "label": "Run Simulation", "x": 200.0, "y": 480.0, "w": 300.0, "h": 120.0},
+            ], str(img))
+            self.assertEqual([m["label"] for m in kept], ["Run Simulation"])
+
+            # 3. Exported steps have distinct t and d (never truncated prefix)
+            bundle = build_course_bundle("ComPhys", "comphys", [], [], [
+                {
+                    "source_video": "lab1.mp4",
+                    "timestamp_sec": 300.0,
+                    "kind": "GUI_ACTION",
+                    "app_name": "Anaconda Prompt",
+                    "observed_change": "User changed directory to D:\\ and opened 'resistor_ckt.csv' at 1.0s.",
+                    "instructions": "User changed directory to D:\\ and opened 'resistor_ckt.csv' at 1.0s.",
+                    "summary": "User changed directory to D:\\ and opened 'resistor_ckt.csv' at 1.0s.",
+                    "cmd": "cd D:\\",
+                    "is_presenter_local": True,
+                    "marks": [],
+                    "image_path": str(img),
+                }
+            ], [])
+            guide_dir = export_to_metro_guide(bundle, tmp / "out")
+            vis_txt = (guide_dir / "visuals.js").read_text(encoding="utf-8")
+            spec = json.loads(vis_txt.split("Kit.gui(\"k-1-1\", ", 1)[1].rsplit(");", 1)[0])
+            st0 = spec["steps"][0]
+            self.assertLessEqual(len(st0["t"]), 52)
+            self.assertFalse(st0["d"].startswith(st0["t"].rstrip("…")))
+            self.assertTrue(st0["d"].startswith("Lecturer "))
+
 
 if __name__ == "__main__":
     unittest.main()

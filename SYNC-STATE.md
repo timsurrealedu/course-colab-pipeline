@@ -2,7 +2,7 @@
 
 - **Repo / Remote:** `https://github.com/timsurrealedu/course-colab-pipeline` (`git@github.com:timsurrealedu/course-colab-pipeline.git`)
 - **Primary OS:** `Either`
-- **Last Edited On:** `Arch` (`2026-12-05 13:25`)
+- **Last Edited On:** `Arch` (`2026-12-05 13:32`)
 - **Branch:** `main`
-- **Git Status:** `pushed` (Fixed PiP corner diffing, OS-noise filtering, right-edge zoom clamping, blank-patch/PiP mark pruning, and `local_qwen` mark-label protection; 27/27 unit tests passing)
-- **Next / Notes:** `Clean comphys-lab.html (10.7 MB, 0 check errors/warnings, 0 audit_marks low-contrast warnings) ready.`
+- **Git Status:** `pushed` (Fixed terminal-app click filtering, top-bar chrome mark pruning, pre-curation mark filtering, and distinct scannable `t` vs. `d` step headers; 28/28 unit tests passing)
+- **Next / Notes:** `Clean comphys-lab.html (10.5 MB, 0 check errors/warnings, 0 audit_marks warnings, 0 duplicate headers, 0 terminal clicks) ready.`
